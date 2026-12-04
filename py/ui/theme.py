@@ -92,6 +92,12 @@ def page_qss() -> str:
         font-family: {MONO}; font-size: 11px;
     }}
     QScrollArea {{ border: none; background: {BG}; }}
+    QToolTip {{
+        color: #ffffff;
+        background: #222222;
+        border: 1px solid #666666;
+        padding: 4px 6px;
+    }}
     """
 
 

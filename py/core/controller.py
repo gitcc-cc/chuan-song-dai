@@ -2,11 +2,9 @@
 业务逻辑层
 ==========
 负责所有业务判断和数据处理，包括：
-- 电机状态映射（数字 → 文字）
-- 舵机方向映射
+- 传送带/转盘状态映射（数字 → 文字）
 - 传感器状态判断
 - 速度值校验和限制
-- 模式切换命令生成
 
 这一层不关心界面怎么显示，也不关心数据怎么传输。
 修改业务规则时，只需要改这个文件。
@@ -20,52 +18,52 @@ class Controller:
     MainWindow 遇到"该怎么判断"的问题时，问 Controller。
     """
 
-    # ============ 电机状态映射表 ============
-    # 主控返回的数字 → (显示文字, 颜色)
-    STATE_MAP = {
+    # ============ 传送带状态映射表 ============
+    # 传送带控制板返回的数字 → (显示文字, 颜色)
+    # 传送带只有两个动作：停止 / 自动（传感器联动）
+    BELT_MAP = {
+        0: ("停止", "#999999"),
+        1: ("自动", "#FFC300"),
+    }
+
+    # ============ 转盘状态映射表 ============
+    # 转盘：停止 / 正转 / 反转
+    TT_MAP = {
         0: ("停止", "#999999"),
         1: ("正转", "#07C160"),
         2: ("反转", "#576B95"),
-        3: ("自动", "#FFC300"),
-    }
-
-    # ============ 舵机方向映射表 ============
-    # 主控返回的数字 → 显示文字
-    DIRECTION_MAP = {
-        0: "—",
-        1: "顺时针",
-        2: "逆时针",
-        3: "传感器",
     }
 
     # ============ 速度范围限制 ============
+    # 转盘速度以百分比表示：0~100（%）
     SPEED_MIN = 0
-    SPEED_MAX = 13
+    SPEED_MAX = 100
 
-    def get_state_text(self, state):
+    def get_belt_text(self, state):
         """
-        根据电机状态数字，返回显示文字和颜色
+        根据传送带状态数字，返回显示文字和颜色
 
         参数:
-            state: 主控返回的状态数字 (0/1/2/3)
+            state: 传送带状态数字 (0=停止, 1=自动)
+
+        返回:
+            (文字, 颜色) 的元组，例如 ("自动", "#FFC300")
+            未知状态返回 ("未知", "#ffffff")
+        """
+        return self.BELT_MAP.get(state, ("未知", "#ffffff"))
+
+    def get_tt_text(self, state):
+        """
+        根据转盘状态数字，返回显示文字和颜色
+
+        参数:
+            state: 转盘状态数字 (0=停止, 1=正转, 2=反转)
 
         返回:
             (文字, 颜色) 的元组，例如 ("正转", "#07C160")
             未知状态返回 ("未知", "#ffffff")
         """
-        return self.STATE_MAP.get(state, ("未知", "#ffffff"))
-
-    def get_direction_text(self, state):
-        """
-        根据状态数字，返回舵机方向描述
-
-        参数:
-            state: 主控返回的状态数字
-
-        返回:
-            方向描述文字，例如 "顺时针"、"逆时针"
-        """
-        return self.DIRECTION_MAP.get(state, "—")
+        return self.TT_MAP.get(state, ("未知", "#ffffff"))
 
     def get_sensor_text(self, sensor):
         """
@@ -80,11 +78,11 @@ class Controller:
         if sensor == 0:
             return ("检测到！", "#fa5151")
         else:
-            return ("未检测", "#333333")
+            return ("未检测", "#909399")
 
     def clamp_speed(self, value):
         """
-        将速度值限制在合法范围内 (0~13)
+        将速度值限制在合法范围内 (0~100，百分比)
 
         参数:
             value: 用户输入的速度值
@@ -94,44 +92,14 @@ class Controller:
         """
         return max(self.SPEED_MIN, min(self.SPEED_MAX, int(value)))
 
-    def get_speed_mode_text(self, mode):
-        """
-        根据模式数字，返回速度模式的显示信息
-
-        参数:
-            mode: 0 = 就地模式，1 = 远程模式
-
-        返回:
-            (按钮文字, 状态栏文字, 颜色) 的元组
-        """
-        if mode == 0:
-            return ("就地模式", "就地", "#07C160")
-        else:
-            return ("远程模式", "远程", "#576B95")
-
-    def get_mode_command(self, current_mode):
-        """
-        根据当前模式，生成切换模式的命令
-
-        参数:
-            current_mode: 当前模式 (0 = 就地，1 = 远程)
-
-        返回:
-            要发送的命令字符串
-        """
-        if current_mode == 0:
-            return "mode remote"  # 当前是就地 → 切到远程
-        else:
-            return "mode local"   # 当前是远程 → 切到就地
-
     def get_speed_command(self, speed_value):
         """
         根据速度值，生成设置速度的命令
 
         参数:
-            speed_value: 速度值 (已校验)
+            speed_value: 速度值 0~100（百分比，已校验）
 
         返回:
-            要发送的命令字符串，例如 "speed 5"
+            要发送的命令字符串，例如 "speed 45"
         """
         return f"speed {speed_value}"

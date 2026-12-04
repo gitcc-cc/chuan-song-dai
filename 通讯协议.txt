@@ -1,22 +1,280 @@
-插ttl
-mosquitto_sub -t "test/hello"   订阅
-mosquitto_pub -t "test/hello" -m "你好MQTT"    发布
+MQTT 通信协议
+==============
 
-传送带，ht/cmd/1         上位机到控制
-传送带，ht/status/1      状态到上位机
-相机，ht/cmd/2 设备到上位机                     xj1 1 1	相机1：检测开，扫码开
-相机，ht/status/2 上位机到设备
-仓储，ht/cmd/3  上位计到仓储                  
-仓储，ht/status/3  仓储到上位计           
+一、主题总表
+------------
+
+| 主题 | 方向 | 格式 | 用途 |
+| --- | --- | --- | --- |
+| `ht/cmd/1` | 上位机 → 产线控制板 | 文本命令 | 传送带、转盘、速度控制 |
+| `ht/status/1` | 产线控制板 → 上位机 | JSON | 传送带、转盘、传送带末端检测状态 |
+| `ht/avail/1` | 产线控制板 → Broker | 文本 | ESP32 与 Broker 的在线状态 |
+| `ht/cmd/2` | 主控 → 上位机 | JSON | 启动或停止视觉任务 |
+| `ht/status/2` | 上位机 → 主控 | JSON | 视觉任务状态和检测/扫码结果 |
+
+说明：
+- `ht/cmd/*` 是控制命令，不使用 retain。
+- `ht/status/*`、`ht/avail/*` 使用 QoS1 + retain。
+- `ht/avail/1` 使用遗嘱机制：在线发 `online`，异常掉线由 Broker 发 `offline`。
+- 上位机使用传送带控制界面的“连接设备”建立全局 Broker 连接。
 
 
-mosquitto_pub -t "ht/cmd/3" -m "xj1 1 1"  发布
-mosquitto_sub -t "ht/cmd/3" 
+二、产线控制协议（站1）
+------------------------
 
-mosquitto_pub -h frp-box.com -p 15545 -t group_chat -m "欢迎" -r  遗留消息
+1. 传送带命令（`ht/cmd/1`）
 
----------订阅
--h brokerip 远程测试输入
--p 15545 指定端口号
----------发布
--r  遗留消息  发布的时候，谁加进来会自动发布一下，相当于公告
+```text
+belt stop    传送带停止
+belt auto    传送带自动运行，传送带末端检测联动
+tt fwd       转盘正转
+tt rev       转盘反转
+tt stop      转盘停止
+speed 35     转盘速度设置为 35%，范围 0-100
+```
+
+2. 产线状态（`ht/status/1`）
+
+```json
+{
+  "belt": 0,
+  "tt": 0,
+  "speed": 0,
+  "sensor": 0
+}
+```
+
+字段说明：
+- `belt`：`0`=传送带停止，`1`=传送带自动运行。
+- `tt`：`0`=转盘停止，`1`=正转，`2`=反转。
+- `speed`：转盘速度，范围 `0-100`。
+- `sensor`：传送带末端检测，`0`=检测到物体，`1`=未检测。
+
+3. 控制板网络状态（`ht/avail/1`）
+
+```text
+online
+offline
+```
+
+界面中的“网络连接”显示的是 ESP32 控制板与 Broker 的连接状态，根据
+`ht/avail/1` 消息判断。
+
+
+三、视觉任务协议（站2）
+------------------------
+
+正式视觉指令统一使用 JSON。旧的 `xj1 1 1` 文本指令、旧 `scan_task`
+字段、MQTT 动态 ROI 字段已经废弃。
+
+全局同一时间只允许执行一个视觉任务，YOLO 与扫码不能同时运行。
+扫码没有最大扫描时间，由主控发送停止指令结束。
+
+任务类型固定：
+- `c1` 执行 YOLO。
+- `c2`、`c3`、`c4` 执行扫码。
+
+1. 启动 C1 YOLO
+
+```json
+{
+  "EN": "1",
+  "task_id": "T0001",
+  "camera_id": "c1"
+}
+```
+
+2. 启动 C2 扫码
+
+```json
+{
+  "EN": "1",
+  "task_id": "T0002",
+  "camera_id": "c2"
+}
+```
+
+3. 停止任务
+
+```json
+{
+  "EN": "0",
+  "task_id": "T0001",
+  "camera_id": "c1"
+}
+```
+
+字段说明：
+- `EN`：启停开关，`"1"` 开始，`"0"` 停止。
+- `task_id`：任务唯一编号，由主控生成；同一物料流程沿用同一个编号。
+- `camera_id`：目标相机槽位，只能填 `c1`、`c2`、`c3`、`c4`。
+
+4. 收到并开始执行
+
+```json
+{
+  "status": "任务执行中",
+  "task_id": "T0001",
+  "camera_id": "c1"
+}
+```
+
+5. YOLO 完成
+
+多个检测结果时只输出置信度最高的一条：
+
+```json
+{
+  "status": "任务完成",
+  "task_id": "T0001",
+  "camera_id": "c1",
+  "color": "红色",
+  "size": "300*300",
+  "position": {
+    "coordinate_type": "pixel",
+    "x": 320,
+    "y": 240
+  }
+}
+```
+
+6. 扫码完成
+
+`codes` 是字符串数组，不是纯文本：
+
+```json
+{
+  "status": "任务完成",
+  "task_id": "T0002",
+  "camera_id": "c2",
+  "codes": ["二维码内容"]
+}
+```
+
+7. 任务停止
+
+```json
+{
+  "status": "空闲",
+  "task_id": "T0001",
+  "camera_id": "c1"
+}
+```
+
+8. 任务繁忙
+
+已经有任务执行中时，新任务或不匹配的停止指令返回当前任务：
+
+```json
+{
+  "status": "任务执行中",
+  "task_id": "T0001",
+  "camera_id": "c1"
+}
+```
+
+所有视觉任务回执只使用三种状态：
+- `任务执行中`
+- `任务完成`
+- `空闲`
+
+ROI 规则：
+- MQTT 不设置扫码 ROI。
+- C2 的产线扫码 ROI 由 C1 标定映射生成。
+- C2 的手动默认 ROI 独立保存，不被映射 ROI 覆盖。
+
+
+四、终端调试命令
+----------------
+
+默认 Broker：
+- 地址：`127.0.0.1`
+- 端口：`1883`
+- 用户名/密码：匿名，无需填写
+
+常用参数：
+- `-h`：Broker 地址。
+- `-p`：Broker 端口。
+- `-t`：主题名。
+- `-m`：发送的消息内容。
+- `-v`：订阅时同时显示主题名和消息内容。
+- `-r`：保留消息；普通控制命令不要添加。
+- `-q`：QoS，可选 `0`、`1`、`2`。
+- `-d`：显示调试信息。
+
+1. 订阅产线状态
+
+```bash
+mosquitto_sub -h 127.0.0.1 -p 1883 -t "ht/status/1" -v
+```
+
+2. 订阅 ESP32 网络状态
+
+```bash
+mosquitto_sub -h 127.0.0.1 -p 1883 -t "ht/avail/+" -v
+```
+
+3. 订阅视觉任务指令
+
+```bash
+mosquitto_sub -h 127.0.0.1 -p 1883 -t "ht/cmd/2" -v
+```
+
+4. 订阅视觉任务回执和结果
+
+```bash
+mosquitto_sub -h 127.0.0.1 -p 1883 -t "ht/status/2" -v
+```
+
+5. 发送产线控制命令
+
+```bash
+mosquitto_pub -h 127.0.0.1 -p 1883 -t "ht/cmd/1" -m "belt stop"
+mosquitto_pub -h 127.0.0.1 -p 1883 -t "ht/cmd/1" -m "belt auto"
+mosquitto_pub -h 127.0.0.1 -p 1883 -t "ht/cmd/1" -m "tt fwd"
+mosquitto_pub -h 127.0.0.1 -p 1883 -t "ht/cmd/1" -m "tt rev"
+mosquitto_pub -h 127.0.0.1 -p 1883 -t "ht/cmd/1" -m "tt stop"
+mosquitto_pub -h 127.0.0.1 -p 1883 -t "ht/cmd/1" -m "speed 35"
+```
+
+6. 启动 C1 YOLO
+
+```bash
+mosquitto_pub -h 127.0.0.1 -p 1883 -t "ht/cmd/2" \
+  -m '{"EN":"1","task_id":"T0001","camera_id":"c1"}'
+```
+
+7. 启动 C2 扫码
+
+```bash
+mosquitto_pub -h 127.0.0.1 -p 1883 -t "ht/cmd/2" \
+  -m '{"EN":"1","task_id":"T0002","camera_id":"c2"}'
+```
+
+8. 停止视觉任务
+
+```bash
+mosquitto_pub -h 127.0.0.1 -p 1883 -t "ht/cmd/2" \
+  -m '{"EN":"0","task_id":"T0001","camera_id":"c1"}'
+```
+
+9. 同时查看视觉指令和回执
+
+第一个终端：
+
+```bash
+mosquitto_sub -h 127.0.0.1 -p 1883 -t "ht/cmd/2" -v
+```
+
+第二个终端：
+
+```bash
+mosquitto_sub -h 127.0.0.1 -p 1883 -t "ht/status/2" -v
+```
+
+
+五、后台运行
+------------
+
+MQTT 服务和视觉任务由应用级 `ProductionManager` 管理，不依赖产线控制
+页面是否打开。页面只负责显示状态、检测框、扫码结果和手动调试操作。

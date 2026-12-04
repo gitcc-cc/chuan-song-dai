@@ -10,7 +10,7 @@
 4. 支持默认配置（新安装时自动使用合理的默认值）
 5. 全局单例模式（整个程序只有一个配置管理器实例）
 
-配置文件位置：./config/camera_config.json
+配置文件位置：py/config/camera_config.json
 配置文件格式：JSON（人类可读的文本格式）
 
 使用示例：
@@ -21,6 +21,13 @@
 """
 import json
 from pathlib import Path
+
+
+def _resolve_config_dir(config_dir: str) -> str:
+    """默认配置目录固定为 py/config，避免启动 cwd 不同导致配置分叉。"""
+    if config_dir in ("./config", "config"):
+        return str(Path(__file__).resolve().parent.parent / "config")
+    return config_dir
 
 
 class ConfigManager:
@@ -58,7 +65,7 @@ class ConfigManager:
         """
         # 将目录和文件名组合成完整的文件路径
         # Path("/config/camera_config.json")
-        self.config_path = Path(config_dir) / filename
+        self.config_path = Path(_resolve_config_dir(config_dir)) / filename
         
         # 确保配置文件所在的目录存在
         # parents=True: 如果父目录不存在，递归创建所有父目录
@@ -246,6 +253,15 @@ class ConfigManager:
 _config_instances: dict = {}
 
 
+def reload_config_instances() -> None:
+    """清空缓存，让下次访问重新读取配置目录中的文件。
+
+    配置导入会原子替换整个目录；调用此函数可避免当前进程继续使用
+    导入前缓存的配置单例。
+    """
+    _config_instances.clear()
+
+
 def get_config(config_dir: str = "./config", filename: str = "camera_config.json") -> ConfigManager:
     """
     获取全局配置实例（单例模式）
@@ -267,6 +283,7 @@ def get_config(config_dir: str = "./config", filename: str = "camera_config.json
         # 获取产线控制配置管理器
         prod_config = get_config("./config", "production_config.json")
     """
+    config_dir = _resolve_config_dir(config_dir)
     # 创建唯一的键，用于标识不同的配置文件
     key = f"{config_dir}/{filename}"
     

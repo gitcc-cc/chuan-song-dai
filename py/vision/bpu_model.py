@@ -10,8 +10,9 @@ BPU 模型封装模块（D-Robotics RDK X5）
 这样上层代码（Detector / ProductionManager / Worker）不需要改动，
 一份代码同时支持 .pt（笔记本）和 .bin（RDK BPU）两种模型。
 
-适用模型：YOLOv10 裁剪 raw 头版（输出 [1,6,8400]：4 bbox + 2 cls），
-input_type_rt=nv12，letterbox 640×640，坐标为 letterbox 空间 xyxy。
+适用模型：YOLOv8/YOLOv11 raw 头版（输出 [1,4+C,8400]），
+input_type_rt=nv12，letterbox 640×640，框为 letterbox 空间 xywh（中心点 + 宽高）。
+YOLOv10 之前的 one-to-one / NMS-free 版本也可兼容，但 YOLOv11 仍需运行时 NMS。
 
 使用方式：
     # 仅在 RDK 板上可用（笔记本没有 hbm_runtime，构造时会报错）
@@ -129,7 +130,7 @@ class BpuModel:
         1. letterbox 缩放原图到 640×640（灰边填充，等比例）
         2. BGR 转 NV12（Y 平面 + 交错 UV 平面）
         3. hbm_runtime.run() BPU 推理
-        4. 输出 [1,6,8400] → 拆 bbox/score，逐 anchor 取最大置信度
+        4. 输出 [1,6,8400] → 拆 xywh/score，逐 anchor 取最大置信度
         5. 置信度过滤 + NMS 去重 + max_det 截断
         6. letterbox 空间坐标反算回原图坐标
     """
@@ -169,14 +170,36 @@ class BpuModel:
         self.H = int(shape[2])
         self.W = int(shape[3])
 
+        try:
+            output_shape = self._rt.output_shapes[self._model_name][self._out_name]
+        except Exception:
+            output_shape = ()
+        self._output_shape = tuple(
+            int(dim) for dim in output_shape if int(dim) > 1
+        )
+        self._class_count = self._infer_class_count(self._output_shape)
+        self._output_channels = 4 + self._class_count
+
         # 类别名称：参数传入 > 产线配置 > 默认
         if names is None:
             try:
                 from core.config import get_production_config
-                names = get_production_config().get("bpu_names") or ["圆", "方"]
+                names = get_production_config().get("bpu_names")
             except Exception:
+                names = None
+        if not names:
+            if self._class_count == 1:
+                names = ["方"]
+            elif self._class_count == 2:
                 names = ["圆", "方"]
-        self.names = {i: str(n) for i, n in enumerate(names)}
+            else:
+                names = [f"类别{i}" for i in range(self._class_count)]
+        names = list(names)
+        if len(names) < self._class_count:
+            names.extend(f"类别{i}" for i in range(len(names), self._class_count))
+        self.names = {
+            i: str(name) for i, name in enumerate(names[:self._class_count])
+        }
 
         # 暖机：先跑一次全黑图，把运行时初始化开销消耗在这里
         # （否则第一帧真实推理会慢很多）
@@ -234,6 +257,38 @@ class BpuModel:
 
     # ============ 后处理 ============
     @staticmethod
+    def _infer_class_count(output_shape: Tuple[int, ...]) -> int:
+        """从 [1,C,N] / [1,N,C] 输出形状推断类别数，单类模型返回 1。"""
+        dims = [dim for dim in output_shape if dim > 1]
+        if len(dims) >= 2:
+            channels = min(dims[-2:])
+            if 5 <= channels <= 1024:
+                return channels - 4
+        return 1
+
+    def _normalize_raw_output(self, raw: np.ndarray) -> np.ndarray:
+        """把运行时可能返回的通道优先/锚点优先布局统一为 (C,N)。"""
+        raw = np.asarray(raw)
+        channels = self._output_channels
+
+        if raw.ndim >= 2:
+            if raw.shape[1] == channels:
+                return raw.reshape(channels, -1)
+            if raw.shape[-1] == channels:
+                return raw.reshape(-1, channels).T
+        return raw.reshape(channels, -1)
+
+    @staticmethod
+    def _xywh_to_xyxy(xywh: np.ndarray) -> np.ndarray:
+        """将模型输出的中心点 xywh 转成左上角/右下角 xyxy。"""
+        xyxy = np.empty_like(xywh)
+        xyxy[:, 0] = xywh[:, 0] - xywh[:, 2] / 2
+        xyxy[:, 1] = xywh[:, 1] - xywh[:, 3] / 2
+        xyxy[:, 2] = xywh[:, 0] + xywh[:, 2] / 2
+        xyxy[:, 3] = xywh[:, 1] + xywh[:, 3] / 2
+        return xyxy
+
+    @staticmethod
     def _scale_coords_back(xyxy: np.ndarray, img_w: int, img_h: int,
                            input_w: int, input_h: int) -> np.ndarray:
         """
@@ -255,7 +310,7 @@ class BpuModel:
         执行 BPU 推理，返回原始输出。
 
         返回:
-            (6, N) float32 数组：0:4 行是 bbox（xyxy，letterbox 空间），
+            (4+C, N) float32 数组：0:4 行是 bbox（xywh，letterbox 空间），
             4: 行是各类别分数
 
         异常:
@@ -264,16 +319,23 @@ class BpuModel:
         outs = self._rt.run({self._model_name: {self._input_name: nv12}})
         raw = np.asarray(outs[self._model_name][self._out_name])
 
+        raw = self._normalize_raw_output(raw)
+
         # 量化输出需要反量化（/app/pydev_demo/utils/postprocess_utils.py 的做法）
         if not np.issubdtype(raw.dtype, np.floating):
             q = self._rt.output_quants[self._model_name].get(self._out_name)
             if q is None or q.scale is None:
                 raise RuntimeError(f"BPU 输出为量化格式 ({raw.dtype})，且无量化参数可反算")
-            scale = np.asarray(q.scale, dtype=np.float32).reshape(-1, 1)
-            # 逐通道 scale（axis 0 = 6 行），排布与输出 reshape 后一致
-            scale = scale.reshape(-1, 1)
+            scale_values = np.asarray(q.scale, dtype=np.float32)
+            if scale_values.size == 1:
+                scale = scale_values.reshape(1, 1)
+            elif scale_values.size == self._output_channels:
+                scale = scale_values.reshape(-1, 1)
+            else:
+                raise RuntimeError(
+                    f"无法匹配 BPU 输出量化参数: output={raw.shape}, scale={scale_values.shape}"
+                )
             raw = raw.astype(np.float32) * scale
-        raw = raw.reshape(6, -1)
         return raw
 
     # ============ 主调用（对齐 ultralytics.YOLO.__call__） ============
@@ -306,7 +368,7 @@ class BpuModel:
         nv12 = self._preprocess(frame)
 
         # 2. BPU 推理
-        raw = self._infer_bpu(nv12)   # (6, 8400)
+        raw = self._infer_bpu(nv12)   # (4+C, 8400)
 
         # 3. 逐 anchor 取最大分数 + 类别
         scores = raw[4:]              # (C, N)
@@ -323,7 +385,7 @@ class BpuModel:
             return [_FakeResult(None)]
 
         # 5. NMS 去重（同一物品被多个相邻 anchor 各报一框）
-        boxes = raw[0:4, idx].T            # (M, 4) xyxy，letterbox 空间
+        boxes = self._xywh_to_xyxy(raw[0:4, idx].T)  # (M, 4) xyxy，letterbox 空间
         keep_conf = confs[idx]
         keep_cls = cls_idx[idx]
         # cv2.dnn.NMSBoxes 需要 [x, y, w, h]

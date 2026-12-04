@@ -1,38 +1,37 @@
 {
-  "model_path": "/media/chow/CC/D+/yolo/EzYOLO-main/runs/train/exp_1/weights/best.pt",
+  "model_path": "/home/chow/桌面/9_15ubuntu/models/yolo11n_fang_rdk_x5_20261203/best.pt",
+  "bpu_names": [
+    "方"
+  ],
   "camera_index": 0,
   "conf_threshold": 0.5,
   "iou_threshold": 0.45,
   "window_geometry": null,
   "sidebar_expanded": true,
+  "active_slot": 1,
   "slot_1": {
-    "camera_index": -1,
-    "conf": 0.89,
-    "iou": 0.45,
-    "inference_interval": 9,
-    "qr_interval": 9
+    "camera_index": -2,
+    "conf": 0.5,
+    "iou": 0.24,
+    "inference_interval": 1,
+    "scan_region": null
   },
   "slot_2": {
-    "camera_index": -1,
-    "conf": 0.41,
-    "iou": 0.46,
-    "inference_interval": 20,
-    "qr_interval": 1
+    "camera_index": 0,
+    "qr_interval": 5,
+    "scan_region": null
   },
   "slot_3": {
     "camera_index": -1,
-    "conf": 0.92,
-    "iou": 0.45,
-    "inference_interval": 1,
-    "qr_interval": 1
+    "qr_interval": 1,
+    "scan_region": null
   },
-  "slot_2_conf": 0.41,
-  "slot_3_conf": 0.45,
-  "slot_1_conf": 0.89,
-  "slot_2_iou": 0.46,
-  "slot_2_inference_interval": 20.0,
-  "slot_2_qr_interval": 1.0,
-  "slot_1_inference_interval": 9.0,
-  "slot_1_qr_interval": 9.0,
-  "active_slot": 2
+  "detect_region": null,
+  "slot_4": {
+    "camera_index": -1,
+    "qr_interval": 1,
+    "scan_region": null
+  },
+  "slot_2_qr_interval": 5.0,
+  "scan_mode": "qr"
 }

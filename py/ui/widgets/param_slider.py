@@ -66,10 +66,10 @@ class ParamSlider(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
 
-        # 参数名称标签（固定宽度80像素）
+        # 参数名称标签（固定宽度80像素）——深色面板同款浅字
         self.lbl_name = QLabel(label)
         self.lbl_name.setFixedWidth(56)
-        self.lbl_name.setStyleSheet("font-size: 11px; color: #333;")
+        self.lbl_name.setStyleSheet("font-size: 11px; color: #eee; background: transparent;")
         layout.addWidget(self.lbl_name)
 
         # 水平滑块（拉伸填充）
@@ -80,11 +80,14 @@ class ParamSlider(QWidget):
         self.slider.valueChanged.connect(self._on_slider_changed)
         layout.addWidget(self.slider, stretch=1)
 
-        # 数值输入框（固定宽度70像素，居中对齐）
+        # 数值输入框（固定宽度70像素，居中对齐）——深色底
         self.edit = QLineEdit()
         self.edit.setFixedWidth(56)
         self.edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.edit.setStyleSheet("font-size: 11px;")
+        self.edit.setStyleSheet(
+            "font-size: 11px; background: #1a202c; color: #eee;"
+            " border: 1px solid #4a5568; border-radius: 4px; padding: 2px 4px;"
+        )
         # 连接回车键按下信号到槽函数
         self.edit.returnPressed.connect(self._on_edit_finished)
         layout.addWidget(self.edit)
@@ -93,7 +96,8 @@ class ParamSlider(QWidget):
         if self._unit:
             self.lbl_unit = QLabel(self._unit)
             self.lbl_unit.setFixedWidth(24)
-            self.lbl_unit.setStyleSheet("font-size: 11px; color: #999;")  # 灰色单位文字
+            self.lbl_unit.setStyleSheet(
+                "font-size: 11px; color: #999; background: transparent;")
             layout.addWidget(self.lbl_unit)
 
     def _slider_to_value(self, slider_val: int) -> float:

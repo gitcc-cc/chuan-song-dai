@@ -43,12 +43,14 @@ def start_ros_camera() -> bool:
         True=这次调用启动了节点；False=本来就在跑
     """
     if ros_node_running():
+        print("[ROS相机] 节点已在跑，复用现有进程")
         return False
     cmd = (
         f'{_CAM_ENV} '
         f'setsid ros2 launch {_CAM_PKG} {_CAM_LAUNCH} >> {_CAM_LOG} 2>&1 &'
     )
     subprocess.Popen(["/bin/bash", "-c", cmd], start_new_session=True)
+    print(f"[ROS相机] 节点启动中（日志: {_CAM_LOG}，约5~8秒出流）")
     return True
 
 
@@ -62,3 +64,4 @@ def stop_ros_camera() -> None:
             pass
     # 给节点一点收尾时间（设备释放看后面几秒，等太久没必要）
     time.sleep(0.5)
+    print("[ROS相机] 节点已关闭")

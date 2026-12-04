@@ -8,7 +8,7 @@
 - 推理间隔滑块（1-30帧，默认1，即每帧推理）
 - 扫码间隔滑块（1-30帧，默认1，即每次检测都扫码）
 
-三个槽位各复制一份此面板，通过slot_id区分。
+四个槽位各复制一份此面板，通过slot_id区分。
 
 深度相机融合说明：不再用复选框，深度相机就是下拉框里的一个选项
 （data=-2 标记）。选它走 ROS2 DepthWorker；选普通相机走 OpenCV。
@@ -37,44 +37,70 @@ class SlotConfigPanel(QWidget):
     depth_mode_changed = pyqtSignal(int, bool)   # 深度模式变更信号：(槽位ID, 是否启用)
     restart_camera_clicked = pyqtSignal(int)     # 手动重启相机节点：(槽位ID)
 
-    # 面板样式定义（QGroupBox和QComboBox的样式）
+    # 面板样式：与 CalibPanel/SettingsPanel 同款深色系（黄标题 + 深底控件）
     _STYLE = """
+        QLabel { color: #eee; font-size: 12px; background: transparent; }
         QGroupBox {
-            font-weight: bold;
-            font-size: 11px;
-            border: 1px solid #d0d0d0;
-            border-radius: 6px;
-            margin-top: 8px;
-            padding: 10px 8px 8px 8px;
+            color: #ffdc00; font-weight: bold; font-size: 12px;
+            border: 1px solid #4a5568; border-radius: 6px;
+            margin-top: 8px; padding-top: 8px;
+            background: transparent;
         }
         QGroupBox::title {
             subcontrol-origin: margin;
             left: 10px;
             padding: 0 4px;
         }
-        QComboBox {
-            padding: 4px 8px;
-            border: 1px solid #ccc;
-            border-radius: 4px;
-            font-size: 11px;
+        QComboBox, QSpinBox, QLineEdit {
+            background: #1a202c; color: #eee;
+            border: 1px solid #4a5568; border-radius: 4px;
+            padding: 2px 6px; font-size: 12px;
+        }
+        QComboBox QAbstractItemView {
+            background: #1a202c; color: #eee;
+            selection-background-color: #3182ce;
+        }
+        QPushButton {
+            background: #2d3748; color: #eee; border: 1px solid #4a5568;
+            border-radius: 4px; padding: 5px 12px; font-size: 12px;
+        }
+        QPushButton:hover { background: #3d4a5c; }
+        QPushButton:disabled { color: #777; background: #222; }
+        QSlider::groove:horizontal {
+            background: #1a202c; height: 4px; border-radius: 2px;
+        }
+        QSlider::sub-page:horizontal {
+            background: #4a5568; border-radius: 2px;
+        }
+        QSlider::handle:horizontal {
+            background: #ffdc00; width: 12px; margin: -5px 0;
+            border-radius: 6px;
         }
     """
 
     def __init__(self, slot_id: int, yolo_params: bool = True, parent=None):
         """
         初始化槽位配置面板
-        slot_id: 槽位编号（1-3）
+            slot_id: 槽位编号（1-4）
         yolo_params: 是否显示 YOLO 相关参数（置信度/IoU/推理间隔）。
                      目前只有槽位1跑 YOLO（深度相机检测），槽位2/3 只扫码不检测。
         """
         super().__init__(parent)
         self._slot_id = slot_id  # 保存槽位ID
         self._yolo_params = yolo_params  # YOLO 参数开关（决定滑块创建与存取）
+        # 槽位1锁定深度相机：下拉只留深度项，普通相机不让选（ROS 节点只配它）
+        self._depth_locked = (slot_id == 1)
         self._camera_indices = []  # 摄像头索引列表（与下拉框选项对应）
-        self._depth_active = False  # 深度相机模式状态（选中下拉里的深度项）
+        self._depth_active = self._depth_locked  # 锁定槽出生即深度模式
 
         self.setStyleSheet(self._STYLE)  # 应用样式
         self._setup_ui()  # 构建UI
+        if self._depth_locked:
+            # 锁定槽初始下拉只放深度项（无"请选择"）
+            self.cam_combo.blockSignals(True)
+            self.cam_combo.addItem("深度相机 (HP60C)", DEPTH_TAG)
+            self.cam_combo.setCurrentIndex(0)
+            self.cam_combo.blockSignals(False)
 
     def _setup_ui(self):
         """构建面板UI布局"""
@@ -194,7 +220,12 @@ class SlotConfigPanel(QWidget):
         return self._depth_active
 
     def set_depth_mode(self, enabled: bool):
-        """程序化设置深度相机模式（选中/取消下拉里的深度项，不发信号）"""
+        """程序化设置深度相机模式（选中/取消下拉里的深度项，不发信号）
+
+        槽位1锁定深度：False 请求被忽略（永远保持深度）。
+        """
+        if self._depth_locked:
+            enabled = True  # 锁定槽不允许退出深度
         self._depth_active = enabled
         self.cam_combo.blockSignals(True)
         if enabled:
@@ -212,20 +243,23 @@ class SlotConfigPanel(QWidget):
         """
         设置可选摄像头列表
         cameras: [(index, name), ...] 摄像头索引和名称的元组列表
+        槽位1锁定深度：忽略普通相机列表，下拉只保留深度项。
         """
-        # 阻塞信号防止设置过程中触发camera_changed
         self.cam_combo.blockSignals(True)
         self.cam_combo.clear()  # 清空现有选项
         self._camera_indices = []  # 清空索引列表
+        if self._depth_locked:
+            # 锁定：只有深度相机，无"请选择"
+            self.cam_combo.addItem("深度相机 (HP60C)", DEPTH_TAG)
+            self.cam_combo.setCurrentIndex(0)
+            self.cam_combo.blockSignals(False)
+            return
         # 添加默认选项
         self.cam_combo.addItem("请选择摄像头", -1)
         # 添加所有可用摄像头
         for cam_idx, cam_name in cameras:
             self.cam_combo.addItem(cam_name, cam_idx)
             self._camera_indices.append(cam_idx)
-        # 深度相机作为一个选项融合进下拉（仅1号槽位；data=DEPTH_TAG）
-        if self._slot_id == 1:
-            self.cam_combo.addItem("深度相机 (HP60C)", DEPTH_TAG)
         self.cam_combo.blockSignals(False)  # 恢复信号
 
     def get_camera_index(self) -> int:
@@ -257,7 +291,7 @@ class SlotConfigPanel(QWidget):
         用于加载保存的配置或外部设置参数
         """
         # 设置摄像头索引（-2=深度相机，也是下拉里的一个选项）
-        if "camera_index" in params:
+        if "camera_index" in params and not self._depth_locked:
             cam_idx = params["camera_index"]
             self.cam_combo.blockSignals(True)  # 阻塞信号
             if cam_idx == DEPTH_TAG:

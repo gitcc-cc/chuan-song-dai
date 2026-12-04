@@ -80,17 +80,12 @@ def parse_args():
 # ---------------------------------------------------------------------------
 # sel 状态字典：box=(x1,y1,x2,y2)|None, drag=拖拽状态, shape=(H,W), win=窗口名
 def _img_xy(sel, mx, my):
-    """鼠标窗口坐标 → 图像坐标（WINDOW_NORMAL 缩放窗口下必须做映射）。"""
+    """鼠标坐标 → 图像坐标：Qt 后端（OpenCV 4.11 实测）回调给的 mx/my
+    **已经是图像像素坐标**（内部做过窗口→图像变换，含缩放+留边）。
+    getWindowImageRect 返回的是屏幕坐标系——再拿它变换一次=双重映射，
+    移动/缩放窗口后框子会歪。这里只做夹紧。"""
     H, W = sel["shape"]
-    try:
-        ix, iy, iw, ih = cv2.getWindowImageRect(sel["win"])
-    except cv2.error:
-        ix, iy, iw, ih = 0, 0, 0, 0
-    if iw <= 0 or ih <= 0:
-        ix, iy, iw, ih = 0, 0, W, H
-    x = int(round((mx - ix) * W / iw))
-    y = int(round((my - iy) * H / ih))
-    return max(0, min(W - 1, x)), max(0, min(H - 1, y))
+    return max(0, min(W - 1, int(round(mx)))), max(0, min(H - 1, int(round(my))))
 
 
 def _norm_box(a, b, min_sz=20):
@@ -229,7 +224,7 @@ def decode_in_box(decoder, frame, box):
 
 
 def draw_overlay(frame, results, fps, last_ms, stats, sel=None,
-                 box_msg=None, box_ok=False):
+                 box_msg=None, box_ok=False, t_start=None):
     """画解码框 + 手动画框 + 性能信息。"""
     for r in results:
         x1, y1, x2, y2 = r["bbox"]
@@ -367,7 +362,8 @@ def main():
         prev_t = now
 
         show = draw_overlay(last_frame.copy(), results, fps, last_ms, stats,
-                            sel=sel, box_msg=box_msg, box_ok=box_ok)
+                            sel=sel, box_msg=box_msg, box_ok=box_ok,
+                            t_start=t_start)
         if paused:
             cv2.putText(show, "PAUSED", (8, 100), cv2.FONT_HERSHEY_SIMPLEX,
                         1.0, (0, 0, 255), 3)

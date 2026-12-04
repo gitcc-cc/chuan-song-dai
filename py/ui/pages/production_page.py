@@ -4,14 +4,14 @@
 本文件负责「产线控制」页面的完整 UI 和业务逻辑。
 
 职责概述：
-  1. 管理 3 个独立的检测槽位（相机1/2/3），每个槽位可：
+  1. 管理 4 个独立的检测槽位（相机1/2/3/4），每个槽位可：
      - 选择一个普通 USB 摄像头（OpenCV），或
      - 1号槽位额外支持深度相机模式（ROS2 HP60C，通过 DepthWorker 订阅 RGB+深度话题）
   2. 加载 YOLO 模型并共享给所有槽位（单例模型，多 Worker 共享）
   3. 通过 MQTT 与主控传送带通信：
-     - 接收指令：xj1/xj2/xj3 + 检测/扫码开关
+     - 接收指令：xj1/xj2/xj3/xj4 + 检测/扫码开关
      - 发送检测结果和二维码匹配结果
-  4. UI 布局：左侧参数面板（可折叠） + 顶部工具栏（MQTT状态、启停按钮、日志） + 右侧三列预览与检测列表
+  4. UI 布局：左侧参数面板（可折叠） + 顶部工具栏（MQTT状态、启停按钮、日志） + 单预览/四槽位切换
 
 页面生命周期（由 AppShell 控制）：
   on_show() → 显示时：检测摄像头、同步MQTT、自动打开已保存摄像头预览
@@ -29,6 +29,8 @@
 所有注释面向 PyQt6 初学者，假设读者了解基本的 Python 和 Qt 概念。
 """
 import os
+import zipfile
+from datetime import datetime
 from typing import Optional
 
 # ============ PyQt6 核心模块导入 ============
@@ -44,7 +46,7 @@ from typing import Optional
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGroupBox,
     QPushButton, QLabel, QFileDialog, QSizePolicy, QFrame, QTextEdit,
-    QDialog, QScrollArea, QComboBox, QButtonGroup, QStackedWidget
+    QComboBox, QButtonGroup, QSplitter, QStackedWidget, QMessageBox
 )
 
 # Qt: Qt 枚举命名空间（如 AlignmentFlag.AlignCenter）
@@ -56,21 +58,42 @@ from PyQt6.QtCore import Qt, pyqtSignal, QThread, QTimer
 # ============ 项目内部模块导入 ============
 # BasePage: 所有页面的基类，提供 on_show/on_hide 生命周期方法
 from ui.pages.base_page import BasePage
+# QShortcut/QKeySequence: 页内键盘快捷键（RDK 无截图软件，Ctrl+Shift+S 直存 PNG）
+from PyQt6.QtGui import QShortcut, QKeySequence
 # CameraView: 视频预览组件，支持显示帧、FPS、检测框和二维码
 from ui.widgets.camera_view import CameraView
 # DetectionList: 检测结果列表组件，显示检测到的物体名称、置信度等
 from ui.widgets.detection_list import DetectionList
 # SlotConfigPanel: 单个槽位的参数配置面板（摄像头选择、置信度滑块等）
 from ui.widgets.slot_config_panel import SlotConfigPanel
+# CalibPanel: 颜色标定模式操作面板（悬浮在预览区右上角）
+from ui.widgets.calib_panel import CalibPanel
+# BinaryCalibPanel: HSV 二值化前景/排除范围标定面板
+from ui.widgets.binary_calib_panel import BinaryCalibPanel
+# SettingsPanel: 产线设置侧板（标定同款深色，贴页面右缘）
+from ui.widgets.settings_panel import SettingsPanel
+# DualCameraCalibrationDialog: C1/C2 双相机平面标定覆盖弹窗
+from ui.widgets.dual_camera_calibration import DualCameraCalibrationDialog
+# get_color_sample_store: 颜色样本库全局单例（config/color_samples.json）
+from vision.color_samples import get_color_sample_store
+# get_binary_calibration_store: HSV 二值化标定全局单例
+from vision.binary_calibration import get_binary_calibration_store
+# get_dual_calibration_store: 双相机标定数据持久化（config/dual_camera_calibration.json）
+from vision.dual_calibration import get_dual_calibration_store
 # ProductionManager: 产线管理器（单例），负责模型加载、Worker 启停、MQTT 收发
 # RestartCameraThread: 后台重启深度相机 ROS2 节点的线程
-from vision.production_manager import ProductionManager, RestartCameraThread
+from vision.production_manager import (
+    ProductionManager, RestartCameraThread, get_production_manager
+)
 # BaseCamera: 摄像头基类，提供 list_cameras() 静态方法枚举系统摄像头
 from vision.camera import BaseCamera
 # match_qr_to_detections: 将二维码扫描结果与当前帧的检测框进行匹配绑定
 from vision.qr_decoder import match_qr_to_detections, set_scan_mode, get_scan_mode
 # get_production_config: 获取产线配置的全局单例（JSON 存储）
-from core.config import get_production_config
+from core.config import get_production_config, reload_config_instances
+from core.config_bundle import (
+    ConfigBundleError, export_config_bundle, import_config_bundle,
+)
 # MqttClient: MQTT 客户端类，封装了与主控传送带的通信协议
 from core.mqtt_client import MqttClient
 # get_shared_mqtt: 获取全局唯一的 MqttClient 实例（所有页面共用）
@@ -91,6 +114,7 @@ except ImportError:
 # 避免重复检测系统摄像头（检测耗时约 1-2 秒）
 # None 表示尚未检测，[] 表示检测过但未找到摄像头
 _shared_cameras = None
+SLOT_COUNT = 4
 
 
 def get_shared_cameras():
@@ -145,9 +169,11 @@ class ModelLoadThread(QThread):
     """
 
     # 定义信号：模型加载完成后发射
-    # 参数：(success: bool, message: str)
+    # 参数：(success: bool, message: str, model实例, path)
+    # model 实例由后台线程加载好直接回传 —— GUI 线程不再重复加载
+    # （旧行为：后台只"验证"，GUI 线程 load_model 再真加载一遍 → 双倍耗时+冻界面）
     # connected 到槽函数后，槽函数在主线程执行，可以安全操作 UI
-    loaded = pyqtSignal(bool, str)  # (success, message)
+    loaded = pyqtSignal(bool, str, object, str)  # (success, message, model, path)
 
     def __init__(self, path: str, parent=None):
         """
@@ -168,11 +194,12 @@ class ModelLoadThread(QThread):
         只能做计算/IO 操作，结果通过信号发射回主线程。
         """
         try:
-            # .bin → BPU 模型验证（RDK 板上）；.pt → ultralytics YOLO
+            # .bin → BPU 模型加载（RDK 板上）；.pt → ultralytics YOLO
+            # 真实加载就在后台完成，实例直接回传
             if self._path.endswith(".bin"):
                 from vision.bpu_model import BpuModel
-                BpuModel(self._path)  # 真实加载一次做验证
-                self.loaded.emit(True, "BPU 模型验证通过")
+                model = BpuModel(self._path)
+                self.loaded.emit(True, "BPU 模型加载完成", model, self._path)
                 return
             # 动态导入 ultralytics（避免启动时就加载庞大的 PyTorch）
             from ultralytics import YOLO
@@ -181,10 +208,10 @@ class ModelLoadThread(QThread):
             # 获取模型支持的类别名称（如 {"0": "person", "1": "car", ...}）
             names = model.names if hasattr(model, 'names') else {}
             # 发射成功信号，主线程的 _on_model_loaded 会收到
-            self.loaded.emit(True, f"已加载 {len(names)} 个类别")
+            self.loaded.emit(True, f"已加载 {len(names)} 个类别", model, self._path)
         except Exception as e:
             # 加载失败，发射错误信号（不会崩溃，只是报告错误）
-            self.loaded.emit(False, str(e))
+            self.loaded.emit(False, str(e), None, self._path)
 
 
 class ProductionPage(BasePage):
@@ -256,13 +283,15 @@ class ProductionPage(BasePage):
         self._mqtt: Optional[MqttClient] = None
 
         # 创建产线管理器（单例）—— 核心业务逻辑都在这里
-        self._manager = ProductionManager()
+        self._manager = get_production_manager()
 
         # ============ 连接 Manager 信号到页面槽函数 ============
         # 信号-槽是 PyQt6 的核心机制：当 Manager 发射信号时，页面的对应方法会被调用
         # 这实现了 Manager（数据层）和 Page（UI层）的解耦
         self._manager.slot_started.connect(self._on_slot_started)        # 槽位启动成功
         self._manager.mqtt_cmd_received.connect(self._on_mqtt_cmd_received)  # 收到 MQTT 指令
+        self._manager.mapped_roi_changed.connect(self._on_mapped_roi_changed)
+        self._manager.model_load_finished.connect(self._on_manager_model_load_finished)
         self._manager.slot_activated.connect(self._on_slot_activated)   # MQTT 指令 → 激活/预览切槽
         self._manager.detection_toggled.connect(self._on_detection_toggled)  # 检测开关变化
         self._manager.qr_toggled.connect(self._on_qr_toggled)          # 扫码开关变化
@@ -271,7 +300,7 @@ class ProductionPage(BasePage):
         self._model_load_thread: Optional[ModelLoadThread] = None
 
         # ============ 每个槽位的 UI 组件引用列表 ============
-        # 3 个槽位对应 3 个元素，索引 0-2 对应 槽位1-3
+        # 4 个槽位对应 4 个元素，索引 0-3 对应 槽位1-4
         self._cameras_cache: list = []                    # 摄像头枚举缓存（预览下拉取名）
         self._views = None                                # 兼容占位（后续若需要统一接口可用）
         self._slot_views: list[CameraView] = []           # 视频预览组件
@@ -280,13 +309,25 @@ class ProductionPage(BasePage):
         self._slot_qr_btns: list[QPushButton] = []        # 扫码启停按钮
         self._slot_status_labels: list[QLabel] = []       # 状态标签（预留，未使用）
         self._slot_config_panels: list[SlotConfigPanel] = []  # 参数配置面板
-        self._slot_qr_bindings: list[dict] = [{} for _ in range(3)]  # 二维码与检测框的绑定关系
+        self._slot_qr_bindings: list[dict] = [{} for _ in range(SLOT_COUNT)]
+
+        # 颜色标定模式（仅槽1深度相机）：True 时预览区点选检测框
+        self._calib_active = False
+        self._binary_calib_active = False
 
         # 日志面板（运行日志 + 通讯日志，在 _setup_ui 中创建）
         self._log_widget: QTextEdit = None
 
-        # 设置弹窗（模型/摄像头/参数配置，点工具栏「⚙ 设置」打开）
-        self._settings_dialog: QDialog = None
+        # 设置侧板（标定同款嵌入式，点工具栏「⚙ 设置」开关）
+        self._settings_panel: SettingsPanel = None
+
+        # 双相机标定与 C1→C2 自动扫码 ROI
+        self._dual_store = get_dual_calibration_store()
+        self._dual_dialog = None
+        self._dual_restore_slot_id = None
+        self._last_c1_bbox = None
+        self._mapping_seq = 0
+        self._last_mapped_scan_roi = None
 
         # ============ MQTT 状态轮询定时器 ============
         # 每秒检查一次共享 MQTT 连接状态，更新 UI 指示灯
@@ -339,9 +380,16 @@ class ProductionPage(BasePage):
         main_layout.setContentsMargins(6, 6, 6, 6)  # 外边距：上下左右各 6px
         main_layout.setSpacing(6)  # 控件间距：6px
 
-        # ============ 参数配置面板（塞进弹窗，不占主界面） ============
-        # --- 左侧内容面板 ---
-        # 只在「设置」弹窗里显示；宽度随弹窗拉伸（min 280 保证滑块可读）
+        # ============ 参数配置面板（挂进右侧 SettingsPanel，不占主界面） ============
+        # 设置侧板：标定同款深色 + 黄框，固定宽 380；先挂 page，
+        # _create_preview_area 里 reparent 到 view（贴预览右缘，与标定同款）
+        self._settings_panel = SettingsPanel(parent=self)
+        self._settings_panel.hide()
+        # 面板「关闭」→ 强制收起（lambda 吞掉无参信号）
+        self._settings_panel.close_requested.connect(
+            lambda: self._on_open_settings(force_close=True))
+
+        # --- 内容区（原「左面板」） ---
         self._left_panel = QWidget()
         self._left_panel.setMinimumWidth(280)
         self._left_panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -350,54 +398,88 @@ class ProductionPage(BasePage):
         left_layout.setSpacing(8)  # 控件间距 8px
 
         # --- 模型选择分组框 ---
-        # QGroupBox 自带标题和边框，将模型选择相关控件组合在一起
         self.model_group = QGroupBox("模型设置")
         model_layout = QVBoxLayout(self.model_group)  # 内部垂直布局
 
         # 模型选择按钮行
         model_row = QHBoxLayout()
-        self.btn_model = QPushButton("选择模型 (.pt/.bin)")  # 点击后弹出文件选择对话框
-        self.btn_model.clicked.connect(self._on_select_model)  # 连接点击信号
-        model_row.addWidget(self.btn_model, stretch=1)  # stretch=1 让按钮占满整行
+        self.btn_model_inner = QPushButton("选择模型 (.pt/.bin)")
+        self.btn_model_inner.clicked.connect(self._on_select_model)
+        model_row.addWidget(self.btn_model_inner, stretch=1)
         model_layout.addLayout(model_row)
 
         # 模型路径显示标签（初始显示"未加载模型"，灰色文字）
         self.lbl_model_path = QLabel("未加载模型")
-        self.lbl_model_path.setStyleSheet("color: #999; font-size: 11px;")
-        self.lbl_model_path.setWordWrap(True)  # 长路径自动换行
+        self.lbl_model_path.setObjectName("muted")
+        self.lbl_model_path.setWordWrap(True)
         model_layout.addWidget(self.lbl_model_path)
 
-        left_layout.addWidget(self.model_group)  # （工具栏模型图标钮替代了它，这里保留隐藏）
+        left_layout.addWidget(self.model_group)
+
+        # --- 配置包（跨机器迁移：完整导出 py/config/） ---
+        self.config_bundle_group = QGroupBox("配置包")
+        config_bundle_layout = QVBoxLayout(self.config_bundle_group)
+        config_bundle_layout.setSpacing(6)
+        self.lbl_bundle_status = QLabel("可导出或导入相机、颜色、标定和槽位配置；模型文件需单独选择")
+        self.lbl_bundle_status.setObjectName("muted")
+        self.lbl_bundle_status.setWordWrap(True)
+        config_bundle_layout.addWidget(self.lbl_bundle_status)
+        bundle_buttons = QHBoxLayout()
+        self.btn_export_config = QPushButton("导出配置")
+        self.btn_export_config.setToolTip("将当前全部配置及样本图片打包为 .zip")
+        self.btn_export_config.clicked.connect(self._on_export_config_bundle)
+        bundle_buttons.addWidget(self.btn_export_config, 1)
+        self.btn_import_config = QPushButton("导入配置")
+        self.btn_import_config.setToolTip("从 .zip 导入完整配置，导入后需重启软件")
+        self.btn_import_config.clicked.connect(self._on_import_config_bundle)
+        bundle_buttons.addWidget(self.btn_import_config, 1)
+        config_bundle_layout.addLayout(bundle_buttons)
+        left_layout.addWidget(self.config_bundle_group)
 
         # --- 刷新摄像头列表按钮 ---
-        # 热插拔摄像头后点击此按钮重新枚举
         self.btn_refresh_cam = QPushButton("刷新摄像头列表")
         self.btn_refresh_cam.clicked.connect(self._on_refresh_cameras)
         left_layout.addWidget(self.btn_refresh_cam)
 
-        # --- 三个槽位的参数配置面板 ---
-        # 循环创建 3 个 SlotConfigPanel，每个面板管理一个槽位的参数
-        # SlotConfigPanel 内部包含：摄像头下拉列表、置信度滑块、IoU 滱块、深度模式开关等
-        for i in range(3):
+        # --- 四个槽位的参数配置面板 ---
+        for i in range(SLOT_COUNT):
             # YOLO 参数（置信度/IoU/推理间隔）只给槽位1（唯一跑 YOLO 的槽位）；
             # 槽位2/3 只扫码，面板仅剩相机选择+扫码间隔
-            panel = SlotConfigPanel(slot_id=i + 1, yolo_params=(i == 0))  # slot_id 从 1 开始
-            # 连接面板的信号到页面的槽函数：
-            panel.camera_changed.connect(self._on_camera_selected)      # 摄像头选择变化
-            panel.param_changed.connect(self._on_param_changed)        # 参数滑块变化
-            panel.depth_mode_changed.connect(self._on_depth_mode_changed)  # 深度模式开关变化
-            panel.restart_camera_clicked.connect(self._on_restart_camera)   # 手动重启相机节点
-            self._slot_config_panels.append(panel)  # 保存引用，后续需要访问
+            panel = SlotConfigPanel(slot_id=i + 1, yolo_params=(i == 0))
+            panel.camera_changed.connect(self._on_camera_selected)
+            panel.param_changed.connect(self._on_param_changed)
+            panel.depth_mode_changed.connect(self._on_depth_mode_changed)
+            panel.restart_camera_clicked.connect(self._on_restart_camera)
+            self._slot_config_panels.append(panel)
             left_layout.addWidget(panel)
 
-        # addStretch() 在底部添加弹性空间，让上面的控件靠上排列
         left_layout.addStretch()
-        # 左面板内容整体套 QScrollArea：弹窗矮时内容可滚动而不是被裁掉
-        self._settings_scroll = QScrollArea()
-        self._settings_scroll.setWidgetResizable(True)
-        self._settings_scroll.setWidget(self._left_panel)
-        self._settings_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        self._settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._settings_panel.add_content(self._left_panel)
+
+        # ============ 手动扫码区域（每个槽位独立保存） ============
+        self._region_group = QGroupBox("扫码区域（当前槽位独立）")
+        _rgl = QVBoxLayout(self._region_group)
+        _rgl.setSpacing(6)
+        self.lbl_region = QLabel("当前: 全画面（默认）")
+        self.lbl_region.setWordWrap(True)
+        _rgl.addWidget(self.lbl_region)
+        _rbtns = QHBoxLayout()
+        self.btn_draw_region = QPushButton("画检测区域")
+        self.btn_draw_region.setObjectName("primaryBtn")
+        self.btn_draw_region.setToolTip("点击后在当前槽位预览画面上拖拽画一个浅蓝框\n每个槽位分别保存")
+        self.btn_draw_region.clicked.connect(self._on_draw_region_clicked)
+        _rbtns.addWidget(self.btn_draw_region, 1)
+        self.btn_clear_region = QPushButton("清除")
+        self.btn_clear_region.setToolTip("清除当前槽位的手动扫码区域，恢复默认全画面")
+        self.btn_clear_region.clicked.connect(self._on_clear_region_clicked)
+        _rbtns.addWidget(self.btn_clear_region, 1)
+        _rgl.addLayout(_rbtns)
+        self.btn_clear_mapped_roi = QPushButton("清除映射 ROI")
+        self.btn_clear_mapped_roi.setToolTip(
+            "清除 C1→C2 自动映射扫码区域，恢复 C2 手动默认 ROI")
+        self.btn_clear_mapped_roi.clicked.connect(self._on_clear_mapped_roi)
+        _rgl.addWidget(self.btn_clear_mapped_roi)
+        self._settings_panel.content_layout.insertWidget(0, self._region_group)
 
         # ============ 右侧区域（工具栏 + 三列预览） ============
         right_container = QWidget()
@@ -449,6 +531,36 @@ class ProductionPage(BasePage):
         self.btn_func_scan.hide()  # 初始隐藏，_refresh_func_button 按预览源切换
         toolbar_layout.addWidget(self.btn_func_scan)
 
+        # --- 颜色标定入口（仅槽1深度预览+检测可用，_refresh_calib_button 控制） ---
+        # 背景与扫码/设置同款 toggle_btn；仅图标区分：可点=黑，不可点=白
+        self.btn_color_calib = QPushButton()
+        self.btn_color_calib.setCheckable(True)
+        self.btn_color_calib.setFixedSize(48, 48)
+        self.btn_color_calib.setStyleSheet(theme.toggle_btn())
+        self.btn_color_calib.clicked.connect(self._on_color_calib_clicked)
+        # 悬停提示（想改文案改这里）：
+        self.btn_color_calib.setToolTip("颜色标定")
+        self.btn_color_calib.setEnabled(False)
+        toolbar_layout.addWidget(self.btn_color_calib)
+
+        # --- 二值化标定入口（颜色标定右侧，与双相机标定同款弹出面板） ---
+        self.btn_binary_calib = QPushButton()
+        self.btn_binary_calib.setCheckable(True)
+        self.btn_binary_calib.setFixedSize(48, 48)
+        self.btn_binary_calib.setStyleSheet(theme.toggle_btn())
+        self.btn_binary_calib.clicked.connect(self._on_binary_calib_clicked)
+        self.btn_binary_calib.setToolTip("二值化标定")
+        self.btn_binary_calib.setEnabled(False)
+        toolbar_layout.addWidget(self.btn_binary_calib)
+
+        # --- 双相机标定入口（颜色标定右侧，图标按钮） ---
+        self.btn_dual_calib = QPushButton()
+        self.btn_dual_calib.setFixedSize(48, 48)
+        self.btn_dual_calib.setStyleSheet(theme.toggle_btn())
+        self.btn_dual_calib.setToolTip("双相机标定：C1 深度相机 → C2 RGB 相机")
+        self.btn_dual_calib.clicked.connect(self._open_dual_calibration)
+        toolbar_layout.addWidget(self.btn_dual_calib)
+
         # --- 分隔线 ---
         sep_fa = QFrame()
         sep_fa.setFrameShape(QFrame.Shape.VLine)
@@ -475,21 +587,15 @@ class ProductionPage(BasePage):
         sep_mb.setFixedHeight(18)
         toolbar_layout.addWidget(sep_mb)
 
-        # --- 模型选择（从左面板上移到工具栏，图标钮） ---
-        self.btn_model = QPushButton()
-        self.btn_model.setFixedSize(48, 48)
-        self.btn_model.setStyleSheet(theme.toggle_btn())
-        self.btn_model.clicked.connect(self._on_select_model)
-        self.btn_model.setToolTip("选择模型 (.pt/.bin)")
-        toolbar_layout.addWidget(self.btn_model)
-        # lbl_model_path 保留对象（多处 setText 引用链），状态同步到 tooltip 而非显示
-
         # --- 设置（图标钮） ---
         self.btn_settings = QPushButton()
+        self.btn_settings.setCheckable(True)
         self.btn_settings.setFixedSize(48, 48)
         self.btn_settings.setStyleSheet(theme.toggle_btn())
         self.btn_settings.setToolTip("设置")
-        self.btn_settings.clicked.connect(self._on_open_settings)
+        # clicked 会带 checked bool——不能直接连 _on_open_settings（会被当成 force_close）
+        self.btn_settings.clicked.connect(
+            lambda _checked=False: self._on_open_settings())
         toolbar_layout.addWidget(self.btn_settings)
 
         # --- XY 坐标显示开关（图标化） ---
@@ -501,12 +607,39 @@ class ProductionPage(BasePage):
         self.btn_show_xy.clicked.connect(self._on_toggle_xy)
         toolbar_layout.addWidget(self.btn_show_xy)
 
+        # --- 截图（图标钮，和模型/设置/XY 一组） ---
+        # 软件内部 grab 抓真实渲染（含框/标签/缩放），RDK 无系统截图软件也能用
+        self._shot_seq = 0  # RDK 时钟可能停在 2000-01-01，序号保证文件名唯一
+        self.btn_screenshot = QPushButton()
+        self.btn_screenshot.setFixedSize(48, 48)
+        self.btn_screenshot.setStyleSheet(theme.toggle_btn())
+        self.btn_screenshot.setToolTip("截图保存预览画面到 ~/截图/（Ctrl+Shift+S）")
+        self.btn_screenshot.clicked.connect(self._on_screenshot)
+        toolbar_layout.addWidget(self.btn_screenshot)
+
         # --- 分隔线 ---
         sep2 = QFrame()
         sep2.setFrameShape(QFrame.Shape.VLine)
         sep2.setStyleSheet("color: #ddd;")
         sep2.setFixedHeight(18)
         toolbar_layout.addWidget(sep2)
+
+        # --- 槽位1深度相机预览结果切换（其他槽位隐藏） ---
+        self._display_mode_labels = ("二值化结果", "YOLO原图", "原图", "深度图")
+        self._display_mode_values = ("binary", "yolo", "original", "depth")
+        self.combo_display_mode = QComboBox()
+        for label, value in zip(
+                self._display_mode_labels, self._display_mode_values):
+            self.combo_display_mode.addItem(label, value)
+        self.combo_display_mode.setCurrentIndex(1)  # 默认显示 YOLO 彩色原图
+        self.combo_display_mode.setFixedHeight(32)
+        self.combo_display_mode.setMinimumWidth(105)
+        self.combo_display_mode.setToolTip(
+            "槽位1预览结果：二值化结果 / YOLO原图 / 原图 / 深度图")
+        self.combo_display_mode.currentIndexChanged.connect(
+            self._on_preview_display_mode_changed)
+        self.combo_display_mode.hide()
+        toolbar_layout.addWidget(self.combo_display_mode)
 
         # --- 扫码模式（全局三档，与相机页共享同一 config） ---
         # qr=只认二维码（默认，最省）；barcode=只认条形码；all=全部尝试
@@ -525,10 +658,19 @@ class ProductionPage(BasePage):
         self.combo_scan_mode.setToolTip("扫码模式：二维码(qr)/条形码(barcode)/全部(all)")
         toolbar_layout.addWidget(self.combo_scan_mode)
 
-        # --- 三个槽位的检测/扫码按钮对象（不再显示，仅做状态桶） ---
+        # --- 状态提示（小日志）：下拉右侧，临时消息 3 秒后消失 ---
+        self.lbl_status = QLabel("")
+        self.lbl_status.setStyleSheet("color: #666; font-size: 11px; padding: 0 8px;")
+        self.lbl_status.setMinimumWidth(110)
+        toolbar_layout.addWidget(self.lbl_status)
+        self._status_timer = QTimer(self)
+        self._status_timer.setSingleShot(True)
+        self._status_timer.timeout.connect(self._clear_status)
+
+        # --- 四个槽位的检测/扫码按钮对象（不再显示，仅做状态桶） ---
         # _slot_start_btns/_slot_qr_btns 在页内各处被引用（状态同步/复位），
         # 对象保留，去工具栏化；面板里的检测/扫码按钮不动（槽位设置区保持原样）
-        for i in range(3):
+        for i in range(SLOT_COUNT):
             slot_id = i + 1
             btn_start = QPushButton()
             btn_start.setCheckable(True)
@@ -543,8 +685,9 @@ class ProductionPage(BasePage):
 
         # --- 激活槽位状态桶（原三按钮组去 UI 化） ---
         # 不再创建 QButtonGroup 界面；_active_slot/_set_active_slot 走整型状态
-        self._slot_switch_labels = ("xj1", "xj2", "xj3")
+        self._slot_switch_labels = ("xj1", "xj2", "xj3", "xj4")
         self._active_slot_id = 1  # 默认 xj1（后面 on_show 按配置恢复）
+        self._slot_scan_regions: list = [None] * SLOT_COUNT
 
 
         # --- 运行日志 / 通讯日志 ---
@@ -600,26 +743,137 @@ class ProductionPage(BasePage):
         self.lbl_preview_slot.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_preview_slot.setStyleSheet("font-weight: bold; font-size: 12px; padding: 2px;")
         layout.addWidget(self.lbl_preview_slot)
+        # 截图按钮在顶部工具栏末尾；页面级键盘快捷键在此挂接
+        self._shot_shortcut = QShortcut(QKeySequence("Ctrl+Shift+S"), self)
+        self._shot_shortcut.activated.connect(self._on_screenshot)
 
         # --- 视频预览组件（全局唯一个） ---
         # CameraView 自定义组件：帧显示/FPS/检测框/二维码标记/鼠标坐标
         view = CameraView()
         view.setMinimumSize(320, 220)
-        layout.addWidget(view, stretch=3)
+
+        # 颜色标定面板：view 的子控件悬浮右上（不进布局 → 不挤占预览尺寸，
+        # 否则面板高度一变画面就 re-fit 抖动）
+        self._calib_panel = CalibPanel(get_color_sample_store(), parent=view)
+        self._calib_panel.hide()
+        self._calib_panel.add_sample_requested.connect(self._on_calib_add_sample)
+        self._calib_panel.exit_requested.connect(
+            lambda: self._exit_calib("手动退出"))
+        view.det_clicked.connect(self._on_calib_box_clicked)
+        view.region_drawn.connect(self._on_region_drawn)  # 画检测区域完成
+        view.set_calib_panel(self._calib_panel)
+
+        self._binary_store = get_binary_calibration_store()
+        self._binary_calib_panel = BinaryCalibPanel(
+            self._binary_store, parent=view)
+        self._binary_calib_panel.hide()
+        self._binary_calib_panel.exit_requested.connect(
+            lambda: self._exit_binary_calib("手动退出"))
+        self._binary_calib_panel.sample_rect_requested.connect(
+            lambda: view.set_sample_rect_mode(True))
+        self._binary_calib_panel.preview_changed.connect(
+            self._on_binary_preview_changed)
+        view.sample_rect_drawn.connect(self._binary_calib_panel.set_sample_rect)
+        view.sample_rect_failed.connect(
+            self._binary_calib_panel.set_sample_error)
+        view.set_binary_calib_panel(self._binary_calib_panel)
+
+        # 设置侧板同样挂 view：贴预览右缘（与标定同坐标系，不贴 page 右缘）
+        if self._settings_panel is not None:
+            self._settings_panel.setParent(view)
+            self._settings_panel.hide()
+            view.set_settings_panel(self._settings_panel)
+
+        vertical_splitter = QSplitter(Qt.Orientation.Vertical)
+        vertical_splitter.setHandleWidth(6)
+        vertical_splitter.setChildrenCollapsible(False)
+        vertical_splitter.addWidget(view)
         self._slot_views.append(view)  # page 内全部 _slot_views[idx] 引用统一走 [0]
 
         # --- 检测结果列表堆栈 ---
         # 一页一个槽位各自的 DetectionList：切激活槽位时换页，切回时原结果还在
         self._slot_list_stack = QStackedWidget()
-        self._slot_list_stack.setMaximumHeight(110)
-        for list_slot in range(3):
+        for list_slot in range(SLOT_COUNT):
             det_list = DetectionList()
-            det_list.setMaximumHeight(104)
             self._slot_lists.append(det_list)
             self._slot_list_stack.addWidget(det_list)
-        layout.addWidget(self._slot_list_stack, stretch=1)
+        vertical_splitter.addWidget(self._slot_list_stack)
+        vertical_splitter.setStretchFactor(0, 3)
+        vertical_splitter.setStretchFactor(1, 1)
+        vertical_splitter.setSizes([480, 160])
+        layout.addWidget(vertical_splitter, stretch=1)
 
         return col
+
+    # ============ 截图 ============
+    def _on_screenshot(self):
+        """
+        保存当前预览画面为 PNG。
+
+        用 QWidget.grab() 直接抓预览组件的真实渲染（帧 + 检测框 +
+        二维码标记 + FPS + 缩放/平移状态）。存到 ~/截图/，保存路径
+        打印到终端作为成功提示（日志=终端，无日志面板）。
+        """
+        path = self._screenshot_path()
+        if not self._slot_views[0].grab().save(path):
+            print(f"[截图] 保存失败: {path}", flush=True)
+            self._flash_status("保存失败", "#e74c3c")
+            return
+        print(f"[截图] 已保存: {path}", flush=True)
+        self._flash_status("保存成功")
+
+    def _flash_status(self, msg: str, color: str = "#07C160"):
+        """工具栏状态条（扫码下拉右侧）：临时消息，绿=成功/红=失败/橙=进行中，3 秒自动清空"""
+        self.lbl_status.setText(msg)
+        self.lbl_status.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: bold; padding: 0 8px;")
+        self._status_timer.start(3000)
+
+    def _clear_status(self):
+        self.lbl_status.setText("")
+
+    def _screenshot_path(self) -> str:
+        """生成截图保存路径：~/截图/预览_<时间戳>_<序号>.png"""
+        out_dir = os.path.expanduser("~/截图")
+        os.makedirs(out_dir, exist_ok=True)
+        self._shot_seq += 1
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        return os.path.join(out_dir, f"预览_{stamp}_{self._shot_seq}.png")
+
+    def _on_export_config_bundle(self):
+        """导出完整配置包，供同版本软件在其他机器导入。"""
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出配置包", "conveyor-upper-config.zip", "配置包 (*.zip)"
+        )
+        if not path:
+            return
+        try:
+            output = export_config_bundle(path)
+        except (OSError, ConfigBundleError) as exc:
+            self.lbl_bundle_status.setText(f"导出失败: {exc}")
+            QMessageBox.warning(self, "导出配置失败", str(exc))
+            return
+        self.lbl_bundle_status.setText(f"已导出: {os.path.basename(output)}")
+        QMessageBox.information(self, "导出配置成功", f"配置包已保存到:\n{output}")
+
+    def _on_import_config_bundle(self):
+        """导入完整配置包；校验成功后替换配置目录并提示重启。"""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入配置包", "", "配置包 (*.zip)"
+        )
+        if not path:
+            return
+        try:
+            config_dir = import_config_bundle(path)
+            reload_config_instances()
+        except (OSError, ConfigBundleError, zipfile.BadZipFile) as exc:
+            self.lbl_bundle_status.setText(f"导入失败: {exc}")
+            QMessageBox.warning(self, "导入配置失败", str(exc))
+            return
+        self.lbl_bundle_status.setText("配置已导入，请重启软件后生效")
+        QMessageBox.information(
+            self, "导入配置成功",
+            f"配置已写入:\n{config_dir}\n请关闭并重启软件。若目标电脑不存在原模型路径，请在设置中重新选择模型。",
+        )
 
     # ============ 模型加载 ============
     def _on_select_model(self):
@@ -646,38 +900,59 @@ class ProductionPage(BasePage):
             return
 
         # 禁用按钮，防止用户在加载过程中重复点击
-        self.btn_model.setEnabled(False)
+        self.btn_model_inner.setEnabled(False)
         # 显示加载状态（模型文件名 + "加载中..."）
         self.lbl_model_path.setText(f"加载中: {os.path.basename(path)} ...")
 
         # 创建后台线程加载模型
         self._model_load_thread = ModelLoadThread(path)
-        # 连接 loaded 信号到回调
-        # lambda 中的 p=path 是为了在闭包中正确捕获 path 值
-        self._model_load_thread.loaded.connect(
-            lambda ok, msg, p=path: self._on_model_loaded(ok, msg, p))
+        # 连接 loaded 信号到回调（信号 4 参数与槽签名一致，直连即可）
+        self._model_load_thread.loaded.connect(self._on_model_loaded)
         self._model_load_thread.start()  # 启动线程，run() 方法开始执行
 
-    def _on_model_loaded(self, ok: bool, message: str, path: str):
+    def _load_model_async(self, path: str):
+        """
+        后台加载模型（GUI 线程不冻结）。
+
+        旧 on_show 自动加载在 GUI 线程同步 load_model：BPU 初始化秒级
+        冻结界面 —— 扫码「启动慢」的真凶。统一走 ModelLoadThread，
+        加载好的实例直接回传注册（不重复加载）。
+        """
+        if self._model_load_thread and self._model_load_thread.isRunning():
+            return  # 已在加载中，不重复起线程
+        if not os.path.exists(path):
+            self._log(f"模型文件不存在: {path}")
+            self.lbl_model_path.setText(f"文件不存在: {os.path.basename(path)}")
+            self.lbl_model_path.setStyleSheet("color: #e74c3c; font-size: 11px;")
+            return
+        self._model_load_thread = ModelLoadThread(path)
+        self._model_load_thread.loaded.connect(self._on_model_loaded)
+        self._model_load_thread.start()
+        self._flash_status("正在加载模型...", "#e6a23c")
+        self._log(f"后台加载模型: {os.path.basename(path)}")
+
+    def _on_model_loaded(self, ok: bool, message: str, model, path: str):
         """
         模型加载完成的回调（在主线程执行，可以安全操作 UI）。
 
         参数：
             ok: 是否加载成功
             message: 成功时显示类别数量，失败时显示错误信息
+            model: 后台线程加载好的模型实例（失败时 None）
             path: 模型文件路径
         """
         # 重新启用按钮
-        self.btn_model.setEnabled(True)
-        if ok:
-            # 加载成功 → 把模型注册到 ProductionManager
-            # Manager 内部会保存模型引用，后续所有 Worker 共享这个模型
+        self.btn_model_inner.setEnabled(True)
+        if ok and model is not None:
+            # 加载成功 → 把后台加载好的模型实例注册到 ProductionManager
+            # （不在 GUI 线程重复加载，避免冻结界面数秒）
             if self._manager:
-                self._manager.load_model(path)
-            # 更新 UI 显示（模型组已隐藏，仅作为状态缓存；tooltip 同步到图标钮）
+                self._manager.set_loaded_model(model, path)
+            # 更新 UI 显示（侧板内模型路径标签 + 工具栏图标 tooltip）
             self.lbl_model_path.setText(f"已加载: {os.path.basename(path)}")
             self.lbl_model_path.setStyleSheet("color: #07C160; font-size: 11px;")  # 绿色表示成功
-            self.btn_model.setToolTip(f"模型已加载: {os.path.basename(path)}\n点击选择 .pt/.bin 模型")
+            self._flash_status("模型加载成功")
+            self.btn_model_inner.setToolTip(f"模型已加载: {os.path.basename(path)}")
             # 保存模型路径到配置文件，下次启动自动加载
             self.config.set("model_path", path)
             self.config.save()
@@ -685,7 +960,19 @@ class ProductionPage(BasePage):
             # 加载失败 → 显示红色错误信息
             self.lbl_model_path.setText(f"加载失败: {message}")
             self.lbl_model_path.setStyleSheet("color: #e74c3c; font-size: 11px;")  # 红色表示失败
-            self.btn_model.setToolTip(f"模型加载失败: {message}\n点击重新选择")
+            self._flash_status("模型加载失败", "#e74c3c")
+            self.btn_model_inner.setToolTip(f"模型加载失败: {message}")
+
+    def _on_manager_model_load_finished(self, ok: bool, message: str, path: str):
+        """应用级后台模型加载完成后同步页面标签。"""
+        self.btn_model_inner.setEnabled(True)
+        if ok:
+            self.lbl_model_path.setText(f"已加载: {os.path.basename(path)}")
+            self.lbl_model_path.setStyleSheet("color: #07C160; font-size: 11px;")
+            self.btn_model_inner.setToolTip(f"模型已加载: {path}")
+        else:
+            self.lbl_model_path.setText(f"加载失败: {message}")
+            self.lbl_model_path.setStyleSheet("color: #e74c3c; font-size: 11px;")
 
     # ============ 槽位启停 ============
     # ============ 工具栏图标钮/功能钮 ============
@@ -695,14 +982,19 @@ class ProductionPage(BasePage):
             return
         self._qta_color_on = "#ffffff"   # checked 绿底白图标
         self._qta_color_off = "#333"   # 未选中黑灰（对齐相机页）
-        for _b in (self.btn_model, self.btn_settings, self.btn_show_xy,
-                   self.btn_func_detect, self.btn_func_scan):
+        for _b in (self.btn_settings, self.btn_show_xy,
+                   self.btn_func_detect, self.btn_func_scan,
+                   self.btn_color_calib, self.btn_binary_calib,
+                   self.btn_dual_calib, self.btn_screenshot):
             _b.setIconSize(_b.size() * 0.6)  # 48px 按钮 → 图标 ~29px（对齐相机页）
-        self.btn_model.setIcon(qta.icon("fa5s.brain", color="#333", scale_factor=1.2))
         self.btn_settings.setIcon(qta.icon("fa5s.cog", color="#333", scale_factor=1.2))
         self.btn_show_xy.setIcon(qta.icon("fa5s.map-marker", color="#333", scale_factor=1.2))
         self.btn_func_detect.setIcon(qta.icon("fa5s.bullseye", color="#333", scale_factor=1.2))
         self.btn_func_scan.setIcon(qta.icon("fa5s.qrcode", color="#333", scale_factor=1.2))
+        self.btn_color_calib.setIcon(qta.icon("fa5s.palette", color="#ffffff", scale_factor=1.2))
+        self.btn_binary_calib.setIcon(qta.icon("fa5s.th-large", color="#ffffff", scale_factor=1.2))
+        self.btn_dual_calib.setIcon(qta.icon("fa5s.camera-retro", color="#333", scale_factor=1.2))
+        self.btn_screenshot.setIcon(qta.icon("fa5s.camera", color="#333", scale_factor=1.2))
 
     def _refresh_func_button(self):
         """按当前预览源切换功能钮二选一：深度=检测(YOLO)、RGB=扫码（严格分开）。"""
@@ -715,6 +1007,8 @@ class ProductionPage(BasePage):
         self.btn_func_detect.setVisible(is_depth)
         self.btn_func_scan.setVisible(not is_depth)
         self._sync_func_button_checked()
+        self._refresh_calib_button()
+        self._refresh_binary_calib_button()
 
     def _sync_func_button_checked(self):
         """功能钮的选中态从对应 Worker 读出（与其检测/扫码是否在跑一致）。"""
@@ -722,8 +1016,8 @@ class ProductionPage(BasePage):
         idx = slot - 1
         m = self._manager
         det_on = False
-        scan_on = self._slot_qr_btns[idx].isChecked() if 0 <= idx < 3 else False
-        start_on = self._slot_start_btns[idx].isChecked() if 0 <= idx < 3 else False
+        scan_on = self._slot_qr_btns[idx].isChecked() if 0 <= idx < SLOT_COUNT else False
+        start_on = self._slot_start_btns[idx].isChecked() if 0 <= idx < SLOT_COUNT else False
         if m:
             det_on = start_on and (
                 (m._depth_mode[idx] and m._depth_workers[idx] and m._depth_workers[idx]._inference_enabled)
@@ -738,7 +1032,7 @@ class ProductionPage(BasePage):
         if scan_on != self.btn_func_scan.isChecked():
             self.btn_func_scan.setChecked(scan_on)
         # 对应的隐藏状态桶按钮也同步（避免面板与工具栏显示分叉）
-        if 0 <= idx < 3:
+        if 0 <= idx < SLOT_COUNT:
             self._slot_start_btns[idx].setChecked(det_on)
             self._slot_qr_btns[idx].setChecked(scan_on)
         # 图标着色
@@ -747,6 +1041,447 @@ class ProductionPage(BasePage):
                 "fa5s.bullseye", color=self._qta_color_on if det_on else self._qta_color_off))
             self.btn_func_scan.setIcon(qta.icon(
                 "fa5s.qrcode", color=self._qta_color_on if scan_on else self._qta_color_off))
+
+    # ============ 颜色标定（仅槽1 深度相机） ============
+    def _refresh_calib_button(self):
+        """按当前状态刷新标定入口钮：资格=槽1+深度模式+预览在跑；标定中恒可点（退出）。
+
+        配色与扫码/设置同款浅色底；图标语义：可点=黑，不可点=白，标定中=绿底白。
+        """
+        btn = getattr(self, "btn_color_calib", None)
+        if btn is None:
+            return
+        if self._calib_active:
+            btn.setEnabled(True)
+            btn.setChecked(True)
+            btn.setToolTip("退出颜色标定")
+            if _HAS_QTA:
+                btn.setIcon(qta.icon("fa5s.palette",
+                                     color="#ffffff", scale_factor=1.2))
+            return
+        ok = (self._manager is not None
+              and self._active_slot() == 1
+              and self._slot_config_panels
+              and self._slot_config_panels[0].is_depth_mode()
+              and self._manager.is_running(1))
+        btn.setEnabled(ok)
+        btn.setChecked(False)
+        # 悬停提示（想改文案改这里；enabled/checked 两态共用一句）：
+        btn.setToolTip("颜色标定")
+        if _HAS_QTA:
+            # 可点 → 黑图标；不可点 → 白图标（浅底上几乎隐形=点不了）
+            btn.setIcon(qta.icon("fa5s.palette",
+                                 color="#333333" if ok else "#ffffff",
+                                 scale_factor=1.2))
+
+    def _on_color_calib_clicked(self):
+        """工具栏标定钮：未标定=进入（带守卫），标定中=退出。"""
+        if self._calib_active:
+            self._exit_calib("手动退出")
+        else:
+            self._enter_calib()
+
+    def _enter_calib(self):
+        """进入颜色标定模式（多重守卫，任一不满足拒绝并提示）。
+
+        不要求识别正在进行——识别关掉后画面上的框会保留，用静止框即可标定。
+        """
+        if self._calib_active:
+            return
+        self._exit_binary_calib("进入颜色标定")
+
+        def fail(msg: str):
+            self._log(f"颜色标定: {msg}")
+            self._flash_status(msg, "#e74c3c")
+
+        if not self._manager:
+            fail("无管理器")
+            return
+        if self._active_slot() != 1:
+            fail("需激活槽位1")
+            return
+        if not self._slot_config_panels[0].is_depth_mode():
+            fail("槽位1需深度相机模式")
+            return
+        if not self._manager.is_running(1):
+            fail("槽位1未预览")
+            return
+        # 静止框即可：识别开过一次、框还在画面上就能标定
+        view = self._slot_views[0]
+        if not view._detections:
+            fail("画面无检测框，请先识别一次")
+            return
+
+        self._calib_active = True
+        view.set_calib_mode(True)
+        view.set_region_draw_mode(False)  # 标定优先，退出画区域模式
+        view.set_calib_selected(-1)
+        # 标定面板与设置侧板都贴右，进标定先收起设置
+        if self._settings_panel is not None and self._settings_panel.isVisible():
+            self._settings_panel.hide()
+            if hasattr(self, "btn_settings"):
+                self.btn_settings.setChecked(False)
+        # 进标定先清列表旧高亮（上一轮残留）
+        if self._slot_lists:
+            self._slot_lists[0].clearSelection()
+            self._slot_lists[0].setCurrentCell(-1, -1)
+        self._calib_panel.refresh()
+        self._calib_panel.set_selected_info(None, False)
+        self._calib_panel.show()
+        # show 后尺寸才定：下一事件循环再钉一次右上角（防初始位置不对）
+        view._position_calib_panel()
+        QTimer.singleShot(0, view._position_calib_panel)
+        self.btn_color_calib.setChecked(True)
+        self._refresh_calib_button()
+        self._flash_status("颜色标定模式", "#e6a23c")
+        self._log("进入颜色标定模式（槽位1 深度相机，可用静止框）")
+
+    def _exit_calib(self, reason: str = ""):
+        """退出标定（幂等；安全退出钩子统一走这里）。"""
+        if not self._calib_active:
+            return
+        self._calib_active = False
+        view = self._slot_views[0]
+        view.set_calib_mode(False)  # 内部清空选中
+        # 检测列表行高亮一并清掉（防退出后残留选中）
+        if self._slot_lists:
+            self._slot_lists[0].clearSelection()
+            self._slot_lists[0].setCurrentCell(-1, -1)
+        self._calib_panel.hide()
+        self._calib_panel.set_selected_info(None, False)
+        self.btn_color_calib.setChecked(False)
+        self._refresh_calib_button()
+        self._flash_status("已退出标定", "#666666")
+        self._log(f"退出颜色标定{('：' + reason) if reason else ''}")
+
+    # ============ 二值化标定（仅槽1 深度相机） ============
+    def _refresh_binary_calib_button(self):
+        btn = getattr(self, "btn_binary_calib", None)
+        if btn is None:
+            return
+        if self._binary_calib_active:
+            btn.setEnabled(True)
+            btn.setChecked(True)
+            btn.setToolTip("退出二值化标定")
+        else:
+            ok = (self._manager is not None
+                  and self._active_slot() == 1
+                  and self._slot_config_panels
+                  and self._slot_config_panels[0].is_depth_mode()
+                  and self._manager.is_running(1))
+            btn.setEnabled(ok)
+            btn.setChecked(False)
+            btn.setToolTip("二值化标定")
+        if _HAS_QTA:
+            color = "#ffffff" if (
+                self._binary_calib_active or not btn.isEnabled()) else "#333333"
+            btn.setIcon(qta.icon(
+                "fa5s.th-large", color=color, scale_factor=1.2))
+
+    def _on_binary_calib_clicked(self):
+        if self._binary_calib_active:
+            self._exit_binary_calib("手动退出")
+        else:
+            self._enter_binary_calib()
+
+    def _enter_binary_calib(self):
+        if self._binary_calib_active:
+            return
+
+        def fail(msg: str):
+            self._log(f"二值化标定: {msg}")
+            self._flash_status(msg, "#e74c3c")
+
+        if not self._manager:
+            fail("无管理器")
+            return
+        if self._active_slot() != 1:
+            fail("需激活槽位1")
+            return
+        if not self._slot_config_panels[0].is_depth_mode():
+            fail("槽位1需深度相机模式")
+            return
+        if not self._manager.is_running(1):
+            fail("槽位1未预览")
+            return
+
+        self._exit_calib("进入二值化标定")
+        self._binary_restore_display_mode = (
+            self.combo_display_mode.currentData() or "original")
+        self._binary_calib_active = True
+        view = self._slot_views[0]
+        view.set_calib_mode(False)
+        view.set_region_draw_mode(False)
+        if self._settings_panel is not None and self._settings_panel.isVisible():
+            self._settings_panel.hide()
+            self.btn_settings.setChecked(False)
+        self._binary_calib_panel.refresh()
+        self._binary_calib_panel.show()
+        view.set_binary_calibration_preview(self._binary_store, True)
+        self._on_binary_preview_changed("highlight")
+        self._binary_calib_panel.btn_highlight.setChecked(True)
+        self._binary_calib_panel.btn_binary.setChecked(False)
+        view._position_binary_calib_panel()
+        QTimer.singleShot(0, view._position_binary_calib_panel)
+        self.btn_binary_calib.setChecked(True)
+        self._refresh_binary_calib_button()
+        self._refresh_calib_button()
+        self._flash_status("二值化标定模式", "#e6a23c")
+        self._log("进入二值化标定模式（前景HSV=白色1，排除优先）")
+
+    def _exit_binary_calib(self, reason: str = ""):
+        if not getattr(self, "_binary_calib_active", False):
+            return
+        self._binary_calib_active = False
+        view = self._slot_views[0]
+        view.set_sample_rect_mode(False)
+        view.clear_sample_rect_marker()
+        view.set_binary_calibration_preview(self._binary_store, False)
+        self._binary_calib_panel.hide()
+        restore = getattr(
+            self, "_binary_restore_display_mode", "original")
+        view.set_display_mode(restore)
+        view.set_detection_box_mode(
+            "refined" if restore in ("binary", "original") else "yolo")
+        self.btn_binary_calib.setChecked(False)
+        self._refresh_binary_calib_button()
+        self._refresh_calib_button()
+        self._flash_status("已退出二值化标定", "#666666")
+        self._log(f"退出二值化标定{('：' + reason) if reason else ''}")
+
+    def _on_binary_preview_changed(self, mode: str):
+        if not getattr(self, "_binary_calib_active", False):
+            return
+        view = self._slot_views[0]
+        view.set_display_mode(mode)
+        view.set_detection_box_mode("refined")
+
+    def _open_dual_calibration(self):
+        """打开覆盖当前软件窗口的 C1/C2 双相机标定弹窗。"""
+        if self._dual_dialog is not None:
+            return
+        self._exit_calib("进入双相机标定")
+        self._exit_binary_calib("进入双相机标定")
+        self._dual_restore_slot_id = self._active_slot_id
+        self._release_previews_for_dual_calibration()
+        dialog = DualCameraCalibrationDialog(
+            self._dual_store,
+            self._manager,
+            get_latest_c1_bbox=lambda: self._last_c1_bbox,
+            get_source_params=lambda: self._slot_config_panels[0].get_params(),
+            get_target_params=lambda: self._slot_config_panels[1].get_params(),
+            parent=self.window(),
+        )
+        window = self.window()
+        dialog.setGeometry(window.geometry())
+        dialog.finished.connect(self._on_dual_calibration_finished)
+        self._dual_dialog = dialog
+        self._log("打开双相机标定（C1 深度相机 → C2 RGB 相机）")
+        dialog.exec()
+
+    def _on_dual_calibration_finished(self, _result=None):
+        self._dual_dialog = None
+        restore_slot = getattr(self, "_dual_restore_slot_id", self._active_slot_id)
+        self._dual_restore_slot_id = None
+        self._activate_slot(restore_slot, reason="双相机标定返回")
+        self._log("双相机标定窗口已返回产线控制")
+
+    def _release_previews_for_dual_calibration(self):
+        """打开标定前释放所有产线预览相机，避免多路帧刷同一个预览控件。"""
+        if not self._manager:
+            return
+        for slot_id in range(1, SLOT_COUNT + 1):
+            if self._manager.is_running(slot_id):
+                self._stop_slot_preview(slot_id)
+        self._slot_views[0].clear()
+
+    def _on_clear_mapped_roi(self):
+        """清除 C1→C2 自动映射 ROI，恢复 C2 手动默认 ROI。"""
+        if self._manager:
+            self._manager.clear_auto_scan_roi(2)
+        self._last_mapped_scan_roi = None
+        self._refresh_mapped_scan_roi_overlay()
+        self._flash_status("已清除映射 ROI")
+        self._log("C2 自动映射 ROI 已清除，恢复手动默认 ROI")
+
+    def _refresh_mapped_scan_roi_overlay(self):
+        """只在 C2 预览时显示自动映射 ROI，切换槽位时自动隐藏。"""
+        if not self._slot_views:
+            return
+        roi = self._last_mapped_scan_roi if self._active_slot() == 2 else None
+        self._slot_views[0].set_mapped_scan_roi(roi)
+
+    def _on_mapped_roi_changed(self, slot_id: int, roi):
+        """Manager 后台映射 C1→C2 后同步预览覆盖层。"""
+        if slot_id != 2:
+            return
+        self._last_mapped_scan_roi = list(roi) if roi else None
+        self._refresh_mapped_scan_roi_overlay()
+
+    def _update_mapped_scan_roi(self, detections: list):
+        """C1 新检测结果映射到 C2；失败立即清除旧映射。"""
+        if not self._manager:
+            return
+        if not detections:
+            self._manager.clear_auto_scan_roi(2)
+            self._last_mapped_scan_roi = None
+            self._refresh_mapped_scan_roi_overlay()
+            return
+        det = detections[0]
+        bbox = det.get("bbox")
+        if not bbox or len(bbox) != 4:
+            self._manager.clear_auto_scan_roi(2)
+            self._last_mapped_scan_roi = None
+            self._refresh_mapped_scan_roi_overlay()
+            self._log("C1→C2 映射失败：检测框无效")
+            return
+        spec = self._find_calibration_spec(det.get("spec"))
+        if not spec or spec.get("status") != "calibrated":
+            self._manager.clear_auto_scan_roi(2)
+            self._last_mapped_scan_roi = None
+            self._refresh_mapped_scan_roi_overlay()
+            self._log("C1→C2 映射失败：当前物料规格未标定")
+            return
+        source_worker = (self._manager._depth_workers[0]
+                         or self._manager._workers[0])
+        target_worker = (self._manager._workers[1]
+                         or self._manager._depth_workers[1])
+        source_size = source_worker.frame_size() if source_worker else None
+        target_size = target_worker.frame_size() if target_worker else None
+        result = self._dual_store.map_bbox(
+            spec["id"], bbox, source_size, target_size)
+        if not result:
+            self._manager.clear_auto_scan_roi(2)
+            self._last_mapped_scan_roi = None
+            self._refresh_mapped_scan_roi_overlay()
+            self._log("C1→C2 映射失败：矩阵或图像分辨率无效")
+            return
+        self._mapping_seq += 1
+        token = f"c1-map-{self._mapping_seq}"
+        if not self._manager.set_auto_scan_roi(2, result["roi"], token):
+            self._manager.clear_auto_scan_roi(2)
+            self._last_mapped_scan_roi = None
+            self._refresh_mapped_scan_roi_overlay()
+            self._log("C1→C2 映射失败：C2 当前无可用图像")
+            return
+        self._last_mapped_scan_roi = list(result["roi"])
+        self._refresh_mapped_scan_roi_overlay()
+
+    def _find_calibration_spec(self, name: str):
+        specs = self._dual_store.list_specs()
+        if name:
+            for spec in specs:
+                if spec.get("name") == name:
+                    return spec
+        active_id = self._dual_store.active_spec_id()
+        return next((spec for spec in specs if spec.get("id") == active_id), None)
+
+    def _on_calib_box_clicked(self, idx: int):
+        """预览区标定点选检测框 → 面板显示信息并放行「添加样本」。"""
+        if not self._calib_active:
+            return
+        if self._active_slot() != 1 or not self._slot_config_panels[0].is_depth_mode():
+            self._exit_calib("槽位已切换")
+            return
+        dets = self._slot_views[0]._detections
+        if not (0 <= idx < len(dets)):
+            return
+        det = dets[idx]
+        info = (f"已选: {det.get('cls_name', '?')} "
+                f"{float(det.get('conf', 0)):.2f}  HSV={det.get('hsv', '?')}")
+        if det.get("depth_mm") is not None:
+            info += f"  深度={det.get('depth_mm')}mm"
+        bbox = det.get("bbox") or []
+        if len(bbox) == 4:
+            area = int((bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
+            info += f"  面积={area}px²"
+        self._calib_panel.set_selected_info(info, True)
+        # 下方检测列表同步高亮该行（seq-1 = 行号；两处共用同一套 conf 排序编号）
+        seq = det.get("seq", idx + 1)
+        row = seq - 1
+        lst = self._slot_lists[0]
+        if 0 <= row < lst.rowCount():
+            lst.selectRow(row)
+            lst.scrollToItem(lst.item(row, 0))
+        self._flash_status("已选中框", "#07C160")
+
+    def _on_calib_add_sample(self, color: str, spec: str = ""):
+        """面板「添加样本」：用画面上的静止框 + 当前预览帧裁剪落盘。
+
+        不要求识别正在跑——识别关掉后框保留，直接读当时判断的颜色。
+        spec = 规格名（大/小等，可空）。
+        """
+        if not self._calib_active:
+            return
+        if (self._active_slot() != 1
+                or not self._slot_config_panels[0].is_depth_mode()
+                or not self._manager
+                or not self._manager.is_running(1)
+                or not self._manager._depth_mode[0]):
+            self._exit_calib("槽位状态已变化")
+            return
+
+        view = self._slot_views[0]
+        idx = view.calib_selected()
+        dets = view._detections
+        if not (0 <= idx < len(dets)):
+            self._calib_panel.set_selected_info("未选中检测框", False)
+            self._flash_status("未选中框", "#e74c3c")
+            return
+        det = dets[idx]
+        bbox = det.get("bbox") or []
+        if len(bbox) != 4:
+            self._flash_status("框无效", "#e74c3c")
+            return
+
+        # 优先用最近一次推理的同源帧+框（识别刚关时仍冻结可用）；
+        # 没有推理帧就退回画面上的当前帧（静止场景下与静止框一致）
+        frame = None
+        source_det = det
+        dw = self._manager._depth_workers[0]
+        if dw is not None:
+            infer_frame, last_dets = dw.last_infer_data()
+            if infer_frame is not None:
+                match = None
+                for d in last_dets or []:
+                    b = d.get("bbox") or []
+                    if len(b) == 4 and all(abs(int(b[i]) - int(bbox[i])) <= 2
+                                           for i in range(4)):
+                        match = d
+                        break
+                if match is not None:
+                    frame = infer_frame
+                    source_det = match
+        if frame is None:
+            frame = view._frame
+        if frame is None:
+            self._flash_status("无画面帧", "#e74c3c")
+            return
+
+        h, w = frame.shape[:2]
+        x1, y1 = max(0, int(bbox[0])), max(0, int(bbox[1]))
+        x2, y2 = min(w, int(bbox[2])), min(h, int(bbox[3]))
+        if x2 <= x1 or y2 <= y1:
+            self._flash_status("裁剪框无效", "#e74c3c")
+            return
+        crop = frame[y1:y2, x1:x2].copy()  # BGR（bridge bgr8）
+        store = get_color_sample_store()
+        # HSV 走 store.extract_hsv（BGR2HSV 中位数）——与推理帧颜色序一致
+        sid = store.add_sample(
+            color, 1, crop,
+            [x1, y1, x2, y2],
+            source_det.get("cls_name", ""),
+            float(source_det.get("conf", 0) or 0),
+            hsv=store.extract_hsv(crop),
+            spec=spec)
+        if not sid:
+            self._flash_status("样本保存失败", "#e74c3c")
+            return
+        self._calib_panel.refresh()
+        n = store.sample_count(color)
+        self._calib_panel.set_selected_info(
+            f"已存样本 {sid[-12:]}（{color} 共 {n}）", True)
+        self._flash_status(f"已添加样本（{color}×{n}）")
 
     def _on_tool_detect_clicked(self):
         """功能钮=检测（深度模式专用）：走 per-slot 检测切换（含启动预览逻辑）。"""
@@ -763,7 +1498,9 @@ class ProductionPage(BasePage):
             # worker 不在 → 先激活（打开相机预览），再开扫码
             self._activate_slot(slot, reason="扫码")
         idx = slot - 1
-        enable = not self.btn_func_scan.isChecked()
+        # 取反源=隐藏状态桶（真值）。不能读本按钮 isChecked()：Qt 点击时已自动
+        # 翻转 checked，再取反会把「想开」算成「想关」→ 按钮永远不保持
+        enable = not self._slot_qr_btns[idx].isChecked()
         self._slot_qr_btns[idx].setChecked(enable)
         self._on_toggle_qr(slot)
         self._sync_func_button_checked()
@@ -771,12 +1508,10 @@ class ProductionPage(BasePage):
     # ============ 槽位激活（单预览串行架构核心） ============
     def _refresh_preview_combo(self):
         """
-        重建预览下拉选项（选项背后挂 (槽位, 相机索引)）。
+        重建预览下拉：固定三条槽位条目。
 
-        条目构成：
-        - 每个槽位绑定的相机构成一条（相机枚举名）
-        - 同名相机在多槽绑定或不绑定重叠时，名称带 xjN 标注
-        - 槽位1额外加一条深度相机（若面板勾了深度模式）
+        文案 = 「槽位N：相机名」（相机名取该槽位面板的绑定，含深度相机/未绑定）。
+        选中任意条 = 切激活到该槽位（换绑相机去槽位设置面板做，下拉只管切换）。
         """
         if not hasattr(self, "combo_preview") or not self._slot_config_panels:
             return
@@ -784,36 +1519,16 @@ class ProductionPage(BasePage):
         self.combo_preview.clear()
         act = self._active_slot()
 
-        # 收集绑定条目 [(cam_idx, name, slot_id)]
-        rows = []
         for i, panel in enumerate(self._slot_config_panels):
-            cam_idx = panel.get_camera_index()
-            if cam_idx < 0:
-                continue  # 该槽未绑定相机，跳过
-            # 深度模式下槽位1显示为深度条目而非相机
-            if i == 0 and panel.is_depth_mode():
-                continue
-            name = self._camera_name(cam_idx)
-            rows.append((cam_idx, name, i + 1))
-
-        # 深度条目（槽位1勾了深度 → 第一条）
-        if self._slot_config_panels[0].is_depth_mode():
-            self.combo_preview.addItem("深度相机 (HP60C)", (-2, -2))
-
-        # 同名区分：同 name 出现 >1 次 → 加 xjN 标注
-        name_cnt = {}
-        for _, name, _slot in rows:
-            name_cnt[name] = name_cnt.get(name, 0) + 1
-        for cam_idx, name, slot_id in rows:
-            label = f"{name} · xj{slot_id}" if name_cnt.get(name, 0) > 1 else name
-            self.combo_preview.addItem(label, (slot_id, cam_idx))
-
-        # 激活槽位的绑定条目置为当前选择（无槽满足时保持不选）
-        for i in range(self.combo_preview.count()):
-            s, c = self.combo_preview.itemData(i)
-            if s == act:
-                self.combo_preview.setCurrentIndex(i)
-                break
+            slot_id = i + 1
+            if slot_id == 1 and panel.is_depth_mode():
+                cam_name = "深度相机 (HP60C)"
+            else:
+                cam_idx = panel.get_camera_index()
+                cam_name = self._camera_name(cam_idx) if cam_idx >= 0 else "未绑定"
+            self.combo_preview.addItem(f"槽位{slot_id}：{cam_name}", slot_id)
+            if slot_id == act:
+                self.combo_preview.setCurrentIndex(i)   # 激活槽对应条目高亮
         self.combo_preview.blockSignals(False)
 
     def _camera_name(self, cam_idx: int) -> str:
@@ -824,80 +1539,101 @@ class ProductionPage(BasePage):
         return f"相机 {cam_idx}"
 
     def _on_preview_cam_selected(self, index: int):
-        """预览下拉选中 → 查绑定槽激活/或把该相机绑到当前激活槽（下拉兼做标定）。"""
+        """预览下拉选中 → 切激活到对应槽位（条目 data=槽位号）。
+
+        换绑相机不在下拉做——去槽位设置面板改（面板改完 _refresh_preview_combo
+        会自动同步文案）。
+        """
         if index < 0 or not self._slot_config_panels:
             return
-        data = self.combo_preview.itemData(index)
-        if not data:
-            return
-        slot_flag, cam_idx = data
-
-        # 深度条目 → 切激活槽1（绑定/深度面板已含开/关逻辑）
-        if slot_flag == -2:
-            self._activate_slot(1, reason="预览下拉(深度)")
+        slot_id = self.combo_preview.itemData(index)
+        if isinstance(slot_id, int) and 1 <= slot_id <= SLOT_COUNT:
+            self._activate_slot(slot_id, reason="预览下拉")
             self._refresh_func_button()
             self._sync_func_button_checked()
-            return
 
-        # 找绑了这台相机的槽位（同名不区分，第一个绑定优先）
-        for i, panel in enumerate(self._slot_config_panels):
-            if panel.get_camera_index() == cam_idx:
-                self._activate_slot(i + 1, reason="预览下拉")
-                self._refresh_func_button()
-                self._sync_func_button_checked()
-                return
-
-        # 没有任何槽绑它 → 把它绑到当前激活槽（下拉兼做标定）
-        cur = self._active_slot()
-        idx = cur - 1
-        panel = self._slot_config_panels[idx]
-        # 程序化把该相机写进槽位面板下拉（blockSignals 防触发 camera_changed 级联）
-        cmb = panel.cam_combo
-        found = False
-        for i in range(cmb.count()):
-            if cmb.itemData(i) == cam_idx:
-                cmb.blockSignals(True)
-                cmb.setCurrentIndex(i)
-                cmb.blockSignals(False)
-                found = True
-                break
-        if not found:
-            self._log(f"槽位{cur}: 该相机不在枚举列表，无法绑定")
-            return
-        self._log(f"槽位{cur}: 绑定相机 {cam_idx}（预览下拉标定）")
-        self._activate_slot(cur, reason="预览下拉(绑定)")
     def _active_slot(self) -> int:
         """当前激活槽位（1/2/3）。取自激活状态桶（原三按钮组去 UI 化）。"""
         return self._active_slot_id
 
     def _set_active_slot(self, slot_id: int):
         """程序化设置激活槽位（UI 对齐：状态桶/标题/列表页/预览下拉）。"""
-        if not (1 <= slot_id <= 3):
+        if not (1 <= slot_id <= SLOT_COUNT):
             return
         self._active_slot_id = slot_id
+        if self._slot_views:
+            self._slot_views[0].set_detect_region(
+                self._slot_scan_regions[slot_id - 1])
+            self._update_region_label(self._slot_scan_regions[slot_id - 1])
         # 检测列表切到该槽位的结果页
         self._slot_list_stack.setCurrentIndex(slot_id - 1)
         # 预览下拉对齐到该槽位绑定的相机名
         self._refresh_preview_combo()
+        self._refresh_calib_button()
+        self._refresh_binary_calib_button()
+        self._refresh_mapped_scan_roi_overlay()
+        self._refresh_preview_display_mode()
+
+    def _refresh_preview_display_mode(self):
+        """只在槽位1预览时显示结果切换；切槽时恢复 YOLO 原图显示。"""
+        if not hasattr(self, "combo_display_mode") or not self._slot_views:
+            return
+        view = self._slot_views[0]
+        slot1_active = self._active_slot() == 1
+        self.combo_display_mode.setVisible(slot1_active)
+        if not slot1_active:
+            view.set_display_mode("yolo")
+            view.set_detection_box_mode("refined")
+            return
+
+        is_depth = (
+            bool(self._slot_config_panels)
+            and self._slot_config_panels[0].is_depth_mode()
+        )
+        for i, value in enumerate(self._display_mode_values):
+            item = self.combo_display_mode.model().item(i)
+            if item is not None:
+                item.setEnabled(value in ("yolo", "original") or is_depth)
+        mode = self.combo_display_mode.currentData() or "yolo"
+        if mode not in ("yolo", "original") and not is_depth:
+            self.combo_display_mode.blockSignals(True)
+            self.combo_display_mode.setCurrentIndex(1)
+            self.combo_display_mode.blockSignals(False)
+            mode = "yolo"
+        view.set_display_mode(mode)
+        view.set_detection_box_mode(
+            "refined" if mode in ("binary", "original") else "yolo")
+
+    def _on_preview_display_mode_changed(self, _index: int):
+        """切换槽位1的显示帧和检测框样式，不修改任何检测计算。"""
+        if not self._slot_views or self._active_slot() != 1:
+            return
+        mode = self.combo_display_mode.currentData() or "yolo"
+        self._slot_views[0].set_display_mode(mode)
+        self._slot_views[0].set_detection_box_mode(
+            "refined" if mode in ("binary", "original") else "yolo")
 
     def _stop_slot_preview(self, slot_id: int):
         """停一个槽位的预览（断信号 → stop_slot → 清空其列表/按钮）。
 
         不动单预览窗画面（下一个槽位的新帧会覆盖）。
         """
+        if self._calib_active and slot_id == 1:
+            self._exit_calib("停止槽位1预览")
+        if self._binary_calib_active and slot_id == 1:
+            self._exit_binary_calib("停止槽位1预览")
         if not self._manager or not self._manager.is_running(slot_id):
             return
         idx = slot_id - 1
         worker = self._manager._workers[idx] or self._manager._depth_workers[idx]
         if worker:
-            try:
-                worker.frame_ready.disconnect()
-                worker.detections_ready.disconnect()
-            except TypeError:
-                pass
+            self._disconnect_preview_signals(worker)
         self._manager.stop_slot(slot_id)
+        # 切换画面时清掉旧帧和旧叠加层，避免 ROI/检测框画到上一相机的残留画面上。
+        self._slot_views[0].clear()
+        self._slot_views[0].reset_frame_count()  # 拍摄帧数从 0 重新数
         # 重置该槽位按钮 + 清空该槽位结果列表
-        if 0 <= idx < 3:
+        if 0 <= idx < SLOT_COUNT:
             self._slot_start_btns[idx].setChecked(False)
             self._slot_start_btns[idx].setText("检测")
             self._slot_lists[idx].clear_all()
@@ -911,9 +1647,11 @@ class ProductionPage(BasePage):
         - 深度模式（槽位1勾选）→ manager.start_slot_depth
         - 普通模式 → manager.start_slot（不启动检测，只预览）
         """
-        if not self._manager or not self._manager.model_loaded:
-            self._log(f"槽位{slot_id}: 模型未加载，无法预览")
+        if not self._manager:
             return False
+        if not self._manager.model_loaded:
+            # 预览/扫码不需要模型（infer 对 model=None 返回空），不再拦启动
+            self._log(f"槽位{slot_id}: 模型未加载（仅预览/扫码可用，检测无结果）")
         idx = slot_id - 1
         is_depth = (idx == 0 and self._slot_config_panels[idx].is_depth_mode())
         if is_depth:
@@ -946,20 +1684,27 @@ class ProductionPage(BasePage):
         4. UI 对齐：按钮/标题/列表堆栈/面板折叠 + config 存档
 
         参数：
-            slot_id: 目标槽位（1/2/3）
+            slot_id: 目标槽位（1/2/3/4）
             reason: 触发来源（manual / mqtt / restore），仅日志可见
         """
-        if not (1 <= slot_id <= 3):
+        if not (1 <= slot_id <= SLOT_COUNT):
             return
         cur = self._active_slot()
+        # 标定中切槽 → 立即退出（切槽本身会停预览）
+        if self._calib_active and slot_id != cur:
+            self._exit_calib("切换槽位")
         # 同槽位且在跑 → 无操作
         if cur != slot_id and self._manager:
             self._stop_slot_preview(cur)          # 释放上一个槽位的相机
+        # 先更新激活槽位，再启动新 Worker。
+        # start_slot_depth() 会同步发射 slot_started；如果这里仍保留旧槽位，
+        # _on_slot_started() 会认为新 Worker 不是当前预览源，漏接 frame_ready，
+        # 表现为深度相机黑屏，直到打开标定页后重新启动才恢复。
+        self._set_active_slot(slot_id)
         if self._manager and not self._manager.is_running(slot_id):
             opened = self._open_slot_preview(slot_id)
         else:
             opened = True
-        self._set_active_slot(slot_id)
         # 预览标题
         idx = slot_id - 1
         if self._slot_config_panels[idx].is_depth_mode():
@@ -987,13 +1732,15 @@ class ProductionPage(BasePage):
         检测需要用户再点击「检测」按钮才会启动。
 
         参数：
-            slot_id: 槽位编号（1/2/3）
+            slot_id: 槽位编号（1/2/3/4）
             cam_idx: 摄像头索引（-1 表示未选择，>=0 表示具体摄像头）
         """
         idx = slot_id - 1  # 转为 0-based 索引，方便访问列表
 
         if cam_idx < 0:
             # 用户选择了「请选择摄像头」→ 停止该槽位
+            if self._calib_active and slot_id == 1:
+                self._exit_calib("选择摄像头（未选）")
             if self._manager and self._manager.is_running(slot_id):
                 # 先断开 Worker 的信号连接，防止残留帧覆盖 clear 操作
                 # 这是一个常见的 PyQt6 坑：信号未断开时，旧的帧会继续发送到已清空的 View
@@ -1002,8 +1749,7 @@ class ProductionPage(BasePage):
                     try:
                         # disconnect() 不带参数会断开该信号的所有连接
                         # 如果信号本来就没连接，会抛 TypeError，用 try/except 忽略
-                        worker.frame_ready.disconnect()
-                        worker.detections_ready.disconnect()
+                        self._disconnect_preview_signals(worker)
                     except TypeError:
                         pass  # 信号未连接，忽略错误
                 self._manager.stop_slot(slot_id)  # 停止 Worker
@@ -1067,10 +1813,15 @@ class ProductionPage(BasePage):
                                         等待再次点击       等待再次点击
 
         参数：
-            slot_id: 槽位编号（1/2/3）
+            slot_id: 槽位编号（1/2/3/4）
         """
         idx = slot_id - 1  # 0-based 索引
         btn = self._slot_start_btns[idx]
+
+        def _model_missing():
+            """模型未加载：状态条提示（与「模型加载成功」同一位置 lbl_status）。"""
+            self._log(f"槽位{slot_id}: 请先加载模型")
+            self._flash_status("模型未加载", "#e74c3c")
 
         # 串行单预览：点非激活槽的「检测」= 先切激活到该槽（相机切换在 _activate_slot 完成）
         # 之后按 is_running 继续原流程：已在预览 → 切推理开关；否则启动
@@ -1090,7 +1841,7 @@ class ProductionPage(BasePage):
                 else:
                     # 检测已关闭 → 开启（需要先检查模型是否加载）
                     if not self._manager.model_loaded:
-                        self._log(f"槽位{slot_id}: 请先加载模型")
+                        _model_missing()
                         btn.setChecked(False)  # 取消选中状态
                         return
                     self._manager.enable_detection(slot_id)
@@ -1103,7 +1854,7 @@ class ProductionPage(BasePage):
                     self._log(f"槽位{slot_id}: 检测已关闭")
                 else:
                     if not self._manager.model_loaded:
-                        self._log(f"槽位{slot_id}: 请先加载模型")
+                        _model_missing()
                         btn.setChecked(False)
                         return
                     self._manager.enable_detection(slot_id)
@@ -1119,7 +1870,7 @@ class ProductionPage(BasePage):
                 # --- 深度相机模式 ---
                 # 深度相机不需要选择摄像头（通过 ROS2 话题订阅，不走 OpenCV）
                 if not self._manager or not self._manager.model_loaded:
-                    self._log(f"槽位{slot_id}: 请先加载模型")
+                    _model_missing()
                     btn.setChecked(False)
                     return
                 # 显示启动中状态
@@ -1143,7 +1894,7 @@ class ProductionPage(BasePage):
                     btn.setChecked(False)
                     return
                 if not self._manager or not self._manager.model_loaded:
-                    self._log(f"槽位{slot_id}: 请先加载模型")
+                    _model_missing()
                     btn.setChecked(False)
                     return
                 btn.setText("启动中...")
@@ -1165,7 +1916,7 @@ class ProductionPage(BasePage):
         二维码结果会与当前帧的检测框进行匹配（match_qr_to_detections）。
 
         参数：
-            slot_id: 槽位编号（1/2/3）
+            slot_id: 槽位编号（1/2/3/4）
         """
         idx = slot_id - 1
         btn = self._slot_qr_btns[idx]
@@ -1176,6 +1927,7 @@ class ProductionPage(BasePage):
             self._activate_slot(slot_id, reason="扫码按钮")
 
         if self._manager and self._manager.is_running(slot_id):
+            self._manager.touch_activity()
             # 根据当前模式（深度/普通）操作对应的 Worker
             if self._manager._depth_mode[idx]:
                 dw = self._manager._depth_workers[idx]
@@ -1185,6 +1937,7 @@ class ProductionPage(BasePage):
                 worker = self._manager._workers[idx]
                 if worker:
                     worker.set_qr_enabled(enabled)
+        self._on_qr_toggled(slot_id, enabled)
 
     def _on_depth_mode_changed(self, slot_id: int, enabled: bool):
         """
@@ -1209,6 +1962,11 @@ class ProductionPage(BasePage):
         idx = slot_id - 1
         # 更新检测列表的列头显示（添加/移除"深度"列）
         self._slot_lists[idx].set_depth_mode(enabled)
+        # 取消深度模式（槽1）→ 标定失去载体，先退出
+        if self._calib_active and slot_id == 1 and not enabled:
+            self._exit_calib("关闭深度模式")
+        if self._binary_calib_active and slot_id == 1 and not enabled:
+            self._exit_binary_calib("关闭深度模式")
 
         if enabled:
             # ===== 开启深度模式 =====
@@ -1234,11 +1992,7 @@ class ProductionPage(BasePage):
                 # 先断开 Worker 信号（防止残留帧覆盖清空操作）
                 dw = self._manager._depth_workers[idx]
                 if dw:
-                    try:
-                        dw.frame_ready.disconnect()
-                        dw.detections_ready.disconnect()
-                    except TypeError:
-                        pass
+                    self._disconnect_preview_signals(dw)
                 # 停止 DepthWorker
                 self._manager.stop_slot(slot_id)
                 # 重置按钮状态
@@ -1253,6 +2007,20 @@ class ProductionPage(BasePage):
         self._refresh_func_button()
         self._sync_func_button_checked()
         self._refresh_preview_combo()
+        self._refresh_preview_display_mode()
+
+    @staticmethod
+    def _disconnect_preview_signals(worker):
+        for name in (
+                "frame_ready", "binary_frame_ready", "depth_frame_ready",
+                "detections_ready"):
+            signal = getattr(worker, name, None)
+            if signal is None:
+                continue
+            try:
+                signal.disconnect()
+            except TypeError:
+                pass
 
     def _depth_node_running(self) -> bool:
         """
@@ -1317,24 +2085,102 @@ class ProductionPage(BasePage):
             self._manager.start_slot_depth(1, params)
             self._log("深度相机: 预览已恢复")
 
-    def _on_open_settings(self):
+    def _on_open_settings(self, force_close: bool = False):
         """
-        点击「⚙ 设置」按钮 —— 打开参数配置弹窗（非模态）。
+        点击「⚙ 设置」—— 开关嵌入式设置侧板（标定同款，贴页面右缘）。
 
-        非模态（show 而非 exec）：弹窗打开时预览/检测照常跑，可以边看画面边调参。
-        首次点击创建 QDialog，之后仅 show/raise，控件状态在弹窗关闭后保留。
+        非模态：侧板打开时预览/检测照常跑，可边看画面边调参。
+        force_close=True 来自面板「关闭」按钮（工具栏按钮已 checkable 同步）。
         """
-        if self._settings_dialog is None:
-            d = QDialog(self)
-            d.setWindowTitle("产线设置")
-            v = QVBoxLayout(d)
-            v.setContentsMargins(6, 6, 6, 6)
-            v.addWidget(self._settings_scroll)
-            d.setFixedWidth(320)  # 调宽：扫码间隔等滑块不再挤扁
-            self._settings_dialog = d
-        self._settings_dialog.show()
-        self._settings_dialog.raise_()
-        self._settings_dialog.activateWindow()
+        p = self._settings_panel
+        if p is None:
+            return
+        # 标定中不让开设置（两块深色面板叠着乱；标定优先）
+        if not force_close and (self._calib_active or self._binary_calib_active):
+            self._log("标定中，请先退出标定再开设置")
+            if hasattr(self, "btn_settings"):
+                self.btn_settings.setChecked(False)  # 工具栏按钮已先翻转，回退
+            return
+        if force_close or p.isVisible():
+            p.hide()
+            if hasattr(self, "btn_settings"):
+                self.btn_settings.setChecked(False)
+            return
+        p.show()
+        p.raise_()
+        if hasattr(self, "btn_settings"):
+            self.btn_settings.setChecked(True)
+        self._position_settings_panel()
+        # show 后尺寸才定：下一事件循环再钉一次（防初始位置不对，同标定）
+        QTimer.singleShot(0, self._position_settings_panel)
+
+    def _position_settings_panel(self):
+        """设置侧板贴预览 view 右缘（委托 CameraView，与标定同款定位）。"""
+        if not self._slot_views:
+            return
+        self._slot_views[0]._position_settings_panel()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # view 自身 resizeEvent 也会钉 settings；这里兜底（view 尺寸可能滞后一拍）
+        self._position_settings_panel()
+
+    # ============ 手动扫码区域（画框 / 清除 / 应用） ============
+    def _on_draw_region_clicked(self):
+        """设置里点「画扫码区域」→ 当前槽位预览进入画框模式。"""
+        if not self._slot_views:
+            return
+        # 标定模式优先级更高：标定中不让画区域
+        if self._slot_views[0].is_calib_mode():
+            self._log("颜色标定中，请先退出标定再画扫码区域")
+            return
+        self._slot_views[0].set_region_draw_mode(True)
+        self.btn_draw_region.setEnabled(False)
+        self.lbl_region.setText("在当前槽位预览画面上拖拽画框…（松手生效）")
+        self._log("扫码区域: 进入画框模式，请在当前槽位画面上拖拽")
+
+    def _on_clear_region_clicked(self):
+        """清除当前槽位手动扫码区域 → 恢复默认全画面。"""
+        self._apply_scan_region(None)
+        self._log("扫码区域: 当前槽位已清除（恢复全画面）")
+
+    def _on_region_drawn(self, region: list):
+        """CameraView 画框完成 → 只保存并应用到当前槽位。"""
+        self._apply_scan_region(region)
+        self._log(f"扫码区域: 当前槽位已设置 {region}")
+
+    def _apply_scan_region(self, region):
+        """将手动扫码区域保存到当前槽位，并同步该槽位 Worker。"""
+        slot_id = self._active_slot()
+        idx = slot_id - 1
+        normalized = [round(float(v), 4) for v in region] if region else None
+        self._slot_scan_regions[idx] = normalized
+        params = self.config.get(f"slot_{slot_id}", {})
+        if not isinstance(params, dict):
+            params = {}
+        params["scan_region"] = normalized
+        self.config.set(f"slot_{slot_id}", params)
+        if self._slot_views:
+            self._slot_views[0].set_detect_region(normalized)
+        self._update_region_label(normalized)
+        self.config.save()
+        if self._manager:
+            self._manager.set_slot_detect_region(slot_id, normalized)
+            self._manager.set_default_scan_region(slot_id, normalized)
+        # 画框模式收尾
+        for view in self._slot_views:
+            view.set_region_draw_mode(False)
+        if hasattr(self, "btn_draw_region"):
+            self.btn_draw_region.setEnabled(True)
+
+    def _update_region_label(self, region):
+        if region:
+            self.lbl_region.setText(
+                f"槽位xj{self._active_slot()} · 自定义区域 "
+                f"({region[0]:.2f},{region[1]:.2f})-({region[2]:.2f},{region[3]:.2f})")
+        else:
+            self.lbl_region.setText(
+                f"槽位xj{self._active_slot()} · 全画面（默认）")
 
     def _on_toggle_xy(self):
         """
@@ -1380,7 +2226,7 @@ class ProductionPage(BasePage):
         同时保存到配置文件（下次启动自动加载）。
 
         参数：
-            slot_id: 槽位编号（1/2/3）
+            slot_id: 槽位编号（1/2/3/4）
             param_name: 参数名称（如 "conf"、"iou"）
             value: 参数值（浮点数）
         """
@@ -1461,7 +2307,7 @@ class ProductionPage(BasePage):
         3. 通过 Manager 发送检测结果到 MQTT（主控传送带会根据结果做分拣）
 
         参数：
-            slot_id: 槽位编号（1/2/3）
+            slot_id: 槽位编号（1/2/3/4）
             detections: 检测结果列表，每个元素是一个字典，包含：
                 - class_id: 类别 ID
                 - class_name: 类别名称（如 "apple"、"box"）
@@ -1470,22 +2316,60 @@ class ProductionPage(BasePage):
                 - depth: 深度值（毫米，仅深度模式）
         """
         idx = slot_id - 1
-        # 获取该槽位的二维码绑定关系（二维码与检测框的匹配结果）
+        # 获取该槽位的二维码绑定关系（键=原始索引，下面统一重映射到排序后位置）
         qr_bindings = self._slot_qr_bindings[idx]
 
-        # 1. 更新检测列表（显示物体名称、置信度、深度值、二维码）
-        #    update_detections() 会根据 qr_bindings 在对应行显示二维码信息
-        self._slot_lists[idx].update_detections(detections, qr_bindings)
+        # 深度(YOLO)模式：按标定样本分类颜色 + 按像素数分类规格（仅列表显示用）
+        if self._manager and self._manager._depth_mode[idx]:
+            store = get_color_sample_store()
+            for det in detections:
+                det["color"] = store.classify_color(det.get("hsv"))
+                # 判定值与列表同源：面积为 px_area（精测=旋转矩形面积），
+                # 深度模式则使用检测框中心深度。
+                # 缺失/为0 时回退 YOLO 框 AABB（无精测的帧口径一致）
+                area = det.get("px_area") or None
+                if not area:
+                    bbox = det.get("bbox") or []
+                    if len(bbox) == 4:
+                        area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+                # 规格按当前判定依据和该颜色绑定区间分类
+                det["spec"] = store.classify_spec(
+                    det.get("color") or "",
+                    area=area,
+                    depth_mm=det.get("depth_mm"))
 
-        # 2. 更新预览画面上的检测框（在 CameraView 上绘制矩形框 + 类别标签）
-        self._slot_views[0].update_detections(detections)
+        # 统一编号（列表行号 = 预览框 ID = 标定点选下标，三处同一套）：
+        # 拷贝引用按 conf 降序排——不原地 sort，worker 还持有原 list；
+        # seq = 排名+1；qr_bindings 键 从原始索引 重映射到 排序后位置
+        order = sorted(range(len(detections)),
+                       key=lambda k: detections[k].get("conf", 0), reverse=True)
+        sorted_dets = [detections[k] for k in order]
+        for rank, det in enumerate(sorted_dets):
+            det["seq"] = rank + 1
+        orig_to_rank = {orig: rank for rank, orig in enumerate(order)}
+        qr_remapped = {orig_to_rank[k]: v
+                       for k, v in qr_bindings.items() if k in orig_to_rank}
+
+        if slot_id == 1:
+            self._last_c1_bbox = (
+                list(sorted_dets[0].get("bbox", [])) if sorted_dets else None)
+
+        # 1. 更新检测列表（seq 序号 + 颜色/规格两列 + 重映射后的 qr 键）
+        self._slot_lists[idx].update_detections(sorted_dets, qr_remapped)
+
+        # 2. 只让当前激活槽位刷新共享预览，避免迟到信号把旧框画到新相机画面上
+        if slot_id == self._active_slot() and not self._dual_dialog:
+            self._slot_views[0].update_detections(sorted_dets)
         # 注意：不在这里清空二维码图层——_on_detections 可能先于 _on_qr_results 触发，
         # 清空会导致扫码框闪一下就没了。二维码图层由 _on_qr_results 单独更新。
 
-        # 3. 通过 Manager 发送检测结果到 MQTT
-        #    Manager 会将结果格式化为主控能理解的协议格式
-        if self._manager:
-            self._manager.send_detection_result(slot_id, detections, qr_bindings)
+        # 标定中：列表整表重刷会丢选中 → 按当前选中框重放行高亮
+        if self._calib_active and slot_id == 1:
+            sel = self._slot_views[0].calib_selected()
+            lst = self._slot_lists[0]
+            if 0 <= sel < lst.rowCount():
+                lst.selectRow(sel)
+
 
     def _on_qr_results(self, slot_id: int, qr_results: list):
         """
@@ -1497,12 +2381,22 @@ class ProductionPage(BasePage):
         匹配逻辑：二维码的中心点落在哪个检测框内，就绑定到哪个物体。
 
         参数：
-            slot_id: 槽位编号（1/2/3）
+            slot_id: 槽位编号（1/2/3/4）
             qr_results: 二维码扫描结果列表，每个元素包含：
                 - data: 二维码内容（字符串）
                 - bbox: 二维码边界框 [x1, y1, x2, y2]
         """
         idx = slot_id - 1
+
+        valid_codes = [item for item in qr_results if item.get("content")]
+        if valid_codes:
+            if self._manager:
+                self._manager.touch_activity()
+            worker = (self._manager._depth_workers[idx]
+                      or self._manager._workers[idx]) if self._manager else None
+            if worker is not None:
+                worker.set_qr_enabled(False)
+            self._on_qr_toggled(slot_id, False)
 
         # 获取该槽位最近一次的检测结果（用于匹配）
         # 注意：检测结果和二维码结果可能不同步（不同帧），
@@ -1522,13 +2416,20 @@ class ProductionPage(BasePage):
         # 执行匹配：将二维码绑定到检测框
         # 返回值是一个字典：{检测框索引: 二维码数据}
         self._slot_qr_bindings[idx] = match_qr_to_detections(qr_results, detections)
+        # 预览框与列表不在这里刷：码是"事件式"交付（扫出一次就完，下一帧空），
+        # 用事件流刷会闪失。显示统一走 delivered_ready 快照（跟画面同步）。
 
-        # 在预览画面上绘制二维码框和内容（无物体时也能看到扫码结果，方便调试）
-        self._slot_views[0].update_qr_results(qr_results)
+    def _on_slot_delivered(self, slot_id: int, delivered: list):
+        """解码线程交付快照回调：列表 + 预览码框统一用快照（跟画面同步不闪失）。
 
-        # 立即刷新检测列表，让二维码内容马上显示（否则要等下一帧 _on_detections）
-        if detections:
-            self._slot_lists[idx].update_detections(detections, self._slot_qr_bindings[idx])
+        delivered = [{content, bbox, ...}, ...]（画面变自动清空，码在画面里就保持）
+        """
+        idx = slot_id - 1
+        if not 0 <= idx < SLOT_COUNT:
+            return
+        if slot_id == self._active_slot() and not self._dual_dialog:
+            self._slot_views[0].update_qr_results(delivered)
+        self._slot_lists[idx].update_qr_results(delivered)
 
     def _on_worker_error(self, slot_id: int, error: str):
         """
@@ -1538,7 +2439,7 @@ class ProductionPage(BasePage):
         目前只是打印到控制台，后续可以考虑显示到 UI。
 
         参数：
-            slot_id: 槽位编号（1/2/3）
+            slot_id: 槽位编号（1/2/3/4）
             error: 错误信息字符串
         """
         print(f"[产线] 槽位{slot_id} 错误: {error}")
@@ -1559,7 +2460,7 @@ class ProductionPage(BasePage):
         Worker.error_occurred   → _on_worker_error()             处理错误
 
         参数：
-            slot_id: 槽位编号（1/2/3）
+            slot_id: 槽位编号（1/2/3/4）
             worker: 启动的 Worker 实例（DepthWorker 或普通 Worker）
         """
         idx = slot_id - 1
@@ -1571,32 +2472,62 @@ class ProductionPage(BasePage):
         btn.setChecked(False)  # 未选中 = 检测未开启（只是预览）
 
         self._log(f"槽位{slot_id}: 预览已启动")
+        self._refresh_binary_calib_button()
+
+        dual_running = self._dual_dialog is not None
+        if (slot_id == 2 and not dual_running
+                and self._last_mapped_scan_roi):
+            self._manager.set_auto_scan_roi(
+                2, self._last_mapped_scan_roi,
+                f"c1-map-{self._mapping_seq}")
 
         # 获取该槽位的 CameraView 组件
         view = self._slot_views[0]
+        preview_active = (slot_id == self._active_slot_id and not dual_running)
 
         # ============ 连接 Worker 信号到 UI 组件 ============
         # 注意：这些连接在槽位停止时需要断开（否则旧 Worker 的信号会干扰新 Worker）
         # 断开操作在 _on_camera_selected 和 on_hide 中完成
 
-        # 帧信号：每采集一帧就发送到 CameraView 显示
-        worker.frame_ready.connect(view.update_frame)
+        # 产线单预览只接收当前激活槽位的帧；标定窗口的 C1/C2 帧只进标定视图。
+        if preview_active:
+            worker.frame_ready.connect(view.update_rgb_frame)
+            worker.fps_updated.connect(view.update_fps)
+            if hasattr(worker, "binary_frame_ready"):
+                worker.binary_frame_ready.connect(view.update_binary_frame)
+            if hasattr(worker, "depth_frame_ready"):
+                worker.depth_frame_ready.connect(view.update_depth_preview)
+            if hasattr(worker, "decode_stats_ready"):
+                worker.decode_stats_ready.connect(view.update_decode_count)
 
-        # FPS 信号：每秒更新一次 FPS 数值
-        worker.fps_updated.connect(view.update_fps)
+        if not dual_running:
+            # 交付快照信号：本场景已扫出的码（列表+预览框统一显示源，跟画面同步）
+            if hasattr(worker, "delivered_ready"):
+                worker.delivered_ready.connect(
+                    lambda dls, s=slot_id: self._on_slot_delivered(s, dls))
 
-        # 检测结果信号：YOLO 推理完成后发送检测结果
-        # lambda 中的 s=slot_id 是为了在闭包中正确捕获 slot_id 值
-        worker.detections_ready.connect(
-            lambda dets, s=slot_id: self._on_detections(s, dets))
+            # 检测结果信号：YOLO 推理完成后发送检测结果
+            worker.detections_ready.connect(
+                lambda dets, s=slot_id: self._on_detections(s, dets))
 
-        # 二维码结果信号：二维码识别完成后发送结果
-        worker.qr_results_ready.connect(
-            lambda qrs, s=slot_id: self._on_qr_results(s, qrs))
+            # 二维码结果信号：二维码识别完成后发送结果
+            worker.qr_results_ready.connect(
+                lambda qrs, s=slot_id: self._on_qr_results(s, qrs))
 
-        # 错误信号：Worker 发生错误时通知页面
-        worker.error_occurred.connect(
-            lambda err, s=slot_id: self._on_worker_error(s, err))
+            # 错误信号：Worker 发生错误时通知页面
+            worker.error_occurred.connect(
+                lambda err, s=slot_id: self._on_worker_error(s, err))
+
+        # ============ 重放扫码意图 ============
+        # 相机/深度 Worker 是异步创建的：用户在打开窗口期点「扫码」时
+        # _on_toggle_qr 里 is_running=False 会静默丢弃；且 manager 创建
+        # Worker 时硬编码 set_qr_enabled(False)。这里按按钮当前选中态
+        # 补发一次，保证首次点击（含启动前点的）即生效。
+        if not dual_running and hasattr(worker, "set_qr_enabled"):
+            want_qr = self._slot_qr_btns[idx].isChecked()
+            worker.set_qr_enabled(want_qr)
+            if want_qr:
+                self._log(f"槽位{slot_id}: 扫码已开启")
 
     def _on_mqtt_cmd_received(self, payload: str):
         """
@@ -1623,9 +2554,13 @@ class ProductionPage(BasePage):
         Manager._parse_mqtt_cmd 自己处理（enable/disable_detection）。
 
         参数：
-            slot_id: MQTT 指令的目标槽位（1/2/3）
+            slot_id: MQTT 指令的目标槽位（1/2/3/4）
         """
-        self._activate_slot(slot_id, reason="mqtt")
+        if self._manager and self._manager.has_active_task:
+            self._set_active_slot(slot_id)
+            self._log(f"MQTT 任务目标槽位xj{slot_id}（后台执行中）")
+        else:
+            self._activate_slot(slot_id, reason="mqtt")
 
     def _on_detection_toggled(self, slot_id: int, enabled: bool):
         """
@@ -1639,10 +2574,11 @@ class ProductionPage(BasePage):
         所以按钮状态会与实际检测状态保持同步。
 
         参数：
-            slot_id: 槽位编号（1/2/3）
+            slot_id: 槽位编号（1/2/3/4）
             enabled: True=检测已开启, False=检测已关闭
         """
         idx = slot_id - 1
+        # 注意：识别关闭不清框（保留最后一帧结果），标定不因关识别而退出
         btn = self._slot_start_btns[idx]
         if enabled:
             btn.setChecked(True)   # 选中状态 = 检测已开启
@@ -1651,6 +2587,7 @@ class ProductionPage(BasePage):
             btn.setChecked(False)  # 未选中状态 = 检测已关闭
             btn.setText("检测")     # 按钮文字恢复为"检测"
             # 注意：不清理检测框和列表，保留最后一帧的结果供用户查看
+        self._sync_func_button_checked()
 
     def _on_qr_toggled(self, slot_id: int, enabled: bool):
         """
@@ -1659,12 +2596,23 @@ class ProductionPage(BasePage):
         与 _on_detection_toggled 类似，更新扫码按钮的选中状态。
 
         参数：
-            slot_id: 槽位编号（1/2/3）
+            slot_id: 槽位编号（1/2/3/4）
             enabled: True=扫码已开启, False=扫码已关闭
         """
         idx = slot_id - 1
         btn = self._slot_qr_btns[idx]
         btn.setChecked(enabled)  # 同步按钮选中状态
+        btn.style().unpolish(btn)
+        btn.style().polish(btn)
+        if enabled:
+            # 新一轮扫码开始时清掉上一轮冻结结果，避免旧框残留到新画面上。
+            self._slot_lists[idx].update_qr_results([])
+            if slot_id == self._active_slot() and not self._dual_dialog:
+                self._slot_views[0].update_qr_results([])
+        self._sync_func_button_checked()
+        if not enabled:
+            self.btn_func_scan.style().unpolish(self.btn_func_scan)
+            self.btn_func_scan.style().polish(self.btn_func_scan)
 
     def _poll_mqtt_status(self):
         """
@@ -1693,13 +2641,7 @@ class ProductionPage(BasePage):
         # 同步 Manager 的 MQTT 引用
         # 只在 Manager 的 MQTT 引用不是当前共享实例时才更新（避免重复赋值）
         if connected and self._manager:
-            if self._manager._mqtt is not shared:
-                self._manager._mqtt = shared  # 绑定 MQTT 实例到 Manager
-                # 设置产线指令回调：当收到 MQTT 指令时，Manager 会调用 _parse_mqtt_cmd
-                shared.set_prod_cmd_callback(self._manager._parse_mqtt_cmd)
-        elif connected:
-            if self._manager:
-                shared.set_prod_cmd_callback(self._manager._parse_mqtt_cmd)
+            self._manager.bind_mqtt(shared)
 
     # ============ MQTT 连接 ============
     def connect_mqtt(self, broker: str = "127.0.0.1", port: int = 1883):
@@ -1731,9 +2673,7 @@ class ProductionPage(BasePage):
         # 如果已经连接，直接设置回调并返回
         if self._mqtt.is_connected():
             self._set_mqtt_status(True)
-            self._manager._mqtt = self._mqtt
-            # 设置产线指令回调：当收到 MQTT 指令时，Manager 会调用 _parse_mqtt_cmd
-            self._mqtt.set_prod_cmd_callback(self._manager._parse_mqtt_cmd)
+            self._manager.bind_mqtt(self._mqtt)
             return True
 
         # 尝试连接（connect_shared 内部管理连接状态）
@@ -1742,30 +2682,12 @@ class ProductionPage(BasePage):
             # 连接成功
             self._mqtt = get_shared_mqtt()
             self._set_mqtt_status(True)
-            self._manager._mqtt = self._mqtt
-            self._mqtt.set_prod_cmd_callback(self._manager._parse_mqtt_cmd)
+            self._manager.bind_mqtt(self._mqtt)
 
-            # 如果有保存的模型路径且模型未加载，自动加载
-            # 失败时也要更新标签，不能停留在错误的"已加载"状态
+            # 如果有保存的模型路径且模型未加载，后台加载（GUI 线程不冻结）
             model_path = self.config.get("model_path", "")
             if model_path and not self._manager.model_loaded:
-                if not os.path.exists(model_path):
-                    self._log(f"模型文件不存在: {model_path}")
-                    self.lbl_model_path.setText(f"文件不存在: {os.path.basename(model_path)}")
-                    self.lbl_model_path.setStyleSheet("color: #e74c3c; font-size: 11px;")
-                else:
-                    try:
-                        ok = self._manager.load_model(model_path)
-                    except Exception as e:
-                        ok = False
-                        self._log(f"模型加载异常: {e}")
-                    if ok:
-                        self.lbl_model_path.setText(f"已加载: {os.path.basename(model_path)}")
-                        self.lbl_model_path.setStyleSheet("color: #07C160; font-size: 11px;")
-                    else:
-                        self._log(f"模型加载失败: {model_path}")
-                        self.lbl_model_path.setText(f"加载失败: {os.path.basename(model_path)}")
-                        self.lbl_model_path.setStyleSheet("color: #e74c3c; font-size: 11px;")
+                self._load_model_async(model_path)
         else:
             # 连接失败
             self._set_mqtt_status(False)
@@ -1860,15 +2782,20 @@ class ProductionPage(BasePage):
         注意：第 5 步只启动预览，不启动 YOLO 检测。
         检测需要用户手动点击「检测」按钮才会启动。
         """
+        if self._manager:
+            self._manager.touch_activity()
+
         # 0. 扫码模式下拉先对齐全局状态（可能刚在相机页切过）
         _mode_idx = self._scan_mode_values.index(get_scan_mode()) if get_scan_mode() in self._scan_mode_values else 0
         self.combo_scan_mode.blockSignals(True)   # 防触发 _on_scan_mode_changed 再写一遍
         self.combo_scan_mode.setCurrentIndex(_mode_idx)
         self.combo_scan_mode.blockSignals(False)
 
-        # 0.1 左面板的模型分组框不再使用（模型选择已上移工具栏）
-        if hasattr(self, "model_group"):
-            self.model_group.hide()
+        # 0.1 设置侧板默认收起（点工具栏「⚙」再开）；模型分组在侧板内可见
+        if self._settings_panel is not None:
+            self._settings_panel.hide()
+            if hasattr(self, "btn_settings"):
+                self.btn_settings.setChecked(False)
 
         # 1. 同步共享 MQTT 连接状态
         # 全局 MQTT 实例可能在传送带页面已连接，这里直接复用
@@ -1877,9 +2804,7 @@ class ProductionPage(BasePage):
             self._mqtt = shared
             self._set_mqtt_status(True)
             if self._manager:
-                self._manager._mqtt = shared
-                # 设置产线指令回调
-                shared.set_prod_cmd_callback(self._manager._parse_mqtt_cmd)
+                self._manager.bind_mqtt(shared)
 
         # 2. 检测摄像头（使用共享缓存，首次检测后缓存结果）
         cameras = self._detect_cameras()
@@ -1891,30 +2816,10 @@ class ProductionPage(BasePage):
         # 3. 加载已保存的配置（模型路径、各槽位参数等）
         self._load_config()
 
-        # 4. 自动加载已保存的模型
+        # 4. 自动加载已保存的模型（后台线程，GUI 线程不冻结）
         model_path = self.config.get("model_path", "")
         if model_path and not self._manager.model_loaded:
-            if not os.path.exists(model_path):
-                # 文件不存在（如外置盘未挂载）→ 红色提示，不再假装已加载
-                self._log(f"模型文件不存在: {model_path}")
-                self.lbl_model_path.setText(f"文件不存在: {os.path.basename(model_path)}")
-                self.lbl_model_path.setStyleSheet("color: #e74c3c; font-size: 11px;")
-                self.btn_model.setToolTip(f"模型文件不存在: {model_path}\n点击重新选择")
-            else:
-                try:
-                    ok = self._manager.load_model(model_path)
-                except Exception as e:
-                    ok = False
-                    self._log(f"模型加载异常: {e}")
-                if ok:
-                    self.lbl_model_path.setText(f"已加载: {os.path.basename(model_path)}")
-                    self.lbl_model_path.setStyleSheet("color: #07C160; font-size: 11px;")
-                    self.btn_model.setToolTip(f"模型已加载: {os.path.basename(model_path)}\n点击选择 .pt/.bin 模型")
-                else:
-                    self._log(f"模型加载失败: {model_path}")
-                    self.lbl_model_path.setText(f"加载失败: {os.path.basename(model_path)}")
-                    self.lbl_model_path.setStyleSheet("color: #e74c3c; font-size: 11px;")
-                    self.btn_model.setToolTip(f"模型加载失败: {os.path.basename(model_path)}\n点击重新选择")
+            self._load_model_async(model_path)
 
         # 5. 自动打开激活槽位的预览（单预览串行架构：只开这一个）
         # 上次激活槽位从 config 恢复（默认 1），其余槽位不开（要用再点工具栏切换）
@@ -1922,11 +2827,15 @@ class ProductionPage(BasePage):
             saved_active = int(self.config.get("active_slot", 1))
         except (TypeError, ValueError):
             saved_active = 1
-        saved_active = saved_active if 1 <= saved_active <= 3 else 1
+        saved_active = saved_active if 1 <= saved_active <= SLOT_COUNT else 1
         # _activate_slot 内部做 stop(旧)/open(新)/UI 对齐全套；
         # on_hide 已全停过后，这里 stop 分支 no-op；_activate_slot 自身用
         # is_running 判断防重复开启
-        self._activate_slot(saved_active, reason="restore")
+        if self._manager and self._manager.has_active_task:
+            task_slot = self._manager.active_task.get("slot_id", saved_active)
+            self._set_active_slot(task_slot)
+        else:
+            self._activate_slot(saved_active, reason="restore")
 
     def on_hide(self):
         """
@@ -1934,42 +2843,19 @@ class ProductionPage(BasePage):
 
         这是页面的「清理」入口，每次离开产线页面都会执行。
 
-        执行内容：
-        1. 遍历 3 个槽位，停止所有正在运行的 Worker
-        2. 断开 Worker 的信号连接（防止残留帧覆盖清空操作）
-        3. 重置按钮状态（检测按钮恢复为"检测"）
-        4. 清空预览画面和检测列表
-
-        为什么需要断开信号？
-        Worker 停止后可能还有残留帧在信号队列中，
-        如果不断开信号，这些帧会继续发送到已清空的 CameraView，
-        导致画面显示异常。
+        相机由应用级 Manager 管理，离开页面不立即关闭。
+        页面隐藏后开始计算空闲时间，10 分钟无任务/无手动检测时自动关闭。
         """
-        for slot_id in range(1, 4):  # 遍历槽位 1-3
-            if self._manager and self._manager.is_running(slot_id):
-                idx = slot_id - 1
-
-                # 先断开 Worker 信号（防止残留帧干扰）
-                worker = self._manager._workers[idx] or self._manager._depth_workers[idx]
-                if worker:
-                    try:
-                        worker.frame_ready.disconnect()
-                        worker.detections_ready.disconnect()
-                    except TypeError:
-                        pass  # 信号未连接，忽略
-
-                # 停止 Worker（关闭摄像头/深度相机）
-                self._manager.stop_slot(slot_id)
-
-                # 重置按钮状态
-                btn = self._slot_start_btns[idx]
-                btn.setChecked(False)   # 取消选中
-                btn.setText("检测")      # 恢复文字
-                btn.setEnabled(True)    # 启用按钮
-
-                # 清空 UI
-                self._slot_lists[idx].clear_all()  # 清空检测列表
-                self._slot_views[0].clear()       # 清空预览画面
+        self._exit_calib("离开页面")
+        self._exit_binary_calib("离开页面")
+        self._last_mapped_scan_roi = None
+        # 设置侧板跟着收起（下次进页面 on_show 会再关一次）
+        if self._settings_panel is not None:
+            self._settings_panel.hide()
+            if hasattr(self, "btn_settings"):
+                self.btn_settings.setChecked(False)
+        if self._manager:
+            self._manager.mark_idle()
 
     def save_state(self):
         """
@@ -1988,14 +2874,15 @@ class ProductionPage(BasePage):
 
         加载内容：
         1. 模型路径（model_path）→ 更新 UI 显示
-        2. 各槽位参数（slot_1, slot_2, slot_3）→ 传递给 SlotConfigPanel
+        2. 各槽位参数（slot_1, slot_2, slot_3, slot_4）→ 传递给 SlotConfigPanel
 
         配置文件格式示例：
         {
             "model_path": "/path/to/model.pt",
             "slot_1": {"camera_index": 0, "conf": 0.5, "iou": 0.45, ...},
             "slot_2": {"camera_index": 2, "conf": 0.5, ...},
-            "slot_3": {"camera_index": -1, ...}
+            "slot_3": {"camera_index": -1, ...},
+            "slot_4": {"camera_index": -1, ...}
         }
         """
         # 加载模型路径
@@ -2014,27 +2901,38 @@ class ProductionPage(BasePage):
                 self.lbl_model_path.setStyleSheet("color: #999; font-size: 11px;")
 
         # 加载各槽位参数
-        for i in range(3):
+        for i in range(SLOT_COUNT):
             slot_id = i + 1
             params = self.config.get(f"slot_{slot_id}", {})
             if params:
                 # set_params() 会更新 SlotConfigPanel 内部的所有控件值
                 self._slot_config_panels[i].set_params(params)
+                scan_region = params.get("scan_region")
+                if isinstance(scan_region, list) and len(scan_region) == 4:
+                    region = [float(v) for v in scan_region]
+                    self._slot_scan_regions[i] = region
+                    self._manager.set_slot_detect_region(slot_id, region)
+                    self._manager.set_default_scan_region(slot_id, region)
+                else:
+                    self._slot_scan_regions[i] = None
+                    self._manager.set_slot_detect_region(slot_id, None)
+                    self._manager.set_default_scan_region(slot_id, None)
 
     def _save_config(self):
         """
         保存产线配置到 JSON 文件。
 
-        遍历 3 个槽位，从每个 SlotConfigPanel 获取当前参数，
+        遍历 4 个槽位，从每个 SlotConfigPanel 获取当前参数，
         保存到配置文件。
 
         注意：每次保存都会覆盖整个配置文件，
         所以不需要担心增量更新的问题。
         """
-        for i in range(3):
+        for i in range(SLOT_COUNT):
             slot_id = i + 1
             # get_params() 返回当前面板的所有参数字典
             params = self._slot_config_panels[i].get_params()
+            params["scan_region"] = self._slot_scan_regions[i]
             self.config.set(f"slot_{slot_id}", params)
         self.config.save()  # 写入 JSON 文件
 

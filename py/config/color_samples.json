@@ -1,0 +1,39 @@
+{
+  "colors": {},
+  "samples": [],
+  "specs": [
+    "300",
+    "350"
+  ],
+  "settings": {
+    "size_threshold": 8000,
+    "size_high_spec": "",
+    "size_low_spec": "",
+    "spec_ranges": {
+      "测试色": {
+        "大": [
+          7000,
+          9000
+        ]
+      }
+    },
+    "spec_depth_ranges": {},
+    "spec_metric": "depth",
+    "hsv_ranges": {
+      "da": {
+        "h": [
+          94,
+          112
+        ],
+        "s": [
+          33,
+          48
+        ],
+        "v": [
+          57,
+          110
+        ]
+      }
+    }
+  }
+}

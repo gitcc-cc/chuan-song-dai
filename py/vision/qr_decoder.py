@@ -218,7 +218,9 @@ class QRDecoder:
         self._inner = None           # 视图内游标 (qi, mi, si, st)
         self._tallies_px = {}        # 跨调用投票箱 content->[count,[results]]
         self._search_done = False    # 搜索空间走完且无结果（同一画面直接跳过）
+        self._rectify_rounds = 0     # rectify 全空间走完未交付的连续轮次（≥2 判榨干）
         self._quick_tried = False    # 本场景快速主链已跑过（静态跳过重复主链）
+        self._delivered_contents = {}  # 本场景已交付的码 content->[res]（防重复交付+列表/框快照源）
 
     def set_slice(self, slice_ms: int, fp_thresh: float = None):
         """
@@ -259,7 +261,31 @@ class QRDecoder:
         """
         return self._available
 
-    def decode(self, frame: np.ndarray, rois: list = None) -> List[Dict[str, Any]]:
+    def decode(self, frame: np.ndarray, rois: list = None,
+               bounds: list = None) -> List[Dict[str, Any]]:
+        """
+        解码一帧图像中的所有二维码/条形码（出口统一过滤短内容假码）。
+        """
+        results = self._decode_inner(frame, rois, bounds)
+        # 短内容过滤（≥2 有效字符）：噪声图形偶尔被 zbar 解成单字符假码
+        # （实机截图见过 content="·"），单字符直接丢
+        results = [r for r in results
+                   if len(r.get("content", "").strip()) >= 2]
+        if results:
+            # 交付快照统一保存映射回整帧后的坐标，避免 ROI 有 origin 时
+            # 预览扫码框偏移到左上角。
+            self._remember_results(results)
+        return results
+
+    def _remember_results(self, results: List[Dict[str, Any]]) -> None:
+        """保存本帧成功结果，供 DecodeThread 生成冻结显示快照。"""
+        self._delivered_contents = {}
+        for result in results:
+            self._delivered_contents.setdefault(
+                result.get("content", ""), []).append(result)
+
+    def _decode_inner(self, frame: np.ndarray, rois: list = None,
+                      bounds: list = None) -> List[Dict[str, Any]]:
         """
         解码一帧图像中的所有二维码/条形码
 
@@ -268,6 +294,8 @@ class QRDecoder:
             rois: 可选，检测框列表 [[x1,y1,x2,y2], ...]。
                   非空时先对每个框外扩裁剪并放大解码（提升小码成功率），
                   失败再回退整帧解码（整帧同样会 minAreaRect 估角 + 90° 兜底）。
+            bounds: 可选，严格扫码边界 [x1,y1,x2,y2]。设置后所有搜索和
+                    整帧兜底都限制在该区域内，不允许越出任务 ROI。
 
         返回：[{ "bbox": [x1,y1,x2,y2], "content": str, "type": str }, ...]
         """
@@ -275,13 +303,38 @@ class QRDecoder:
             return []
 
         try:
+            origin_x = origin_y = 0
+            if bounds:
+                if len(bounds) != 4:
+                    return []
+                frame_h, frame_w = frame.shape[:2]
+                x1, y1, x2, y2 = [int(v) for v in bounds]
+                x1 = max(0, min(x1, frame_w - 1))
+                y1 = max(0, min(y1, frame_h - 1))
+                x2 = max(x1 + 1, min(x2, frame_w))
+                y2 = max(y1 + 1, min(y2, frame_h))
+                if x2 <= x1 or y2 <= y1:
+                    return []
+                frame = frame[y1:y2, x1:x2]
+                origin_x, origin_y = x1, y1
+                if rois:
+                    rois = [
+                        [max(x1, int(r[0])), max(y1, int(r[1])),
+                         min(x2, int(r[2])), min(y2, int(r[3]))]
+                        for r in rois
+                        if r and len(r) == 4
+                    ]
+                    rois = [r for r in rois if r[2] > r[0] and r[3] > r[1]]
+                    rois = [[r[0] - origin_x, r[1] - origin_y,
+                             r[2] - origin_x, r[3] - origin_y] for r in rois]
+
             # 1) ROI 优先：框外扩约 1/3（给旋转留边），小图再 3x 放大
             if rois:
                 results = self._decode_rois(frame, rois)
                 if results:
                     if self.slice_ms:
                         self._reset_search()
-                    return results
+                    return self._offset_results(results, origin_x, origin_y)
 
             if len(frame.shape) == 3:
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -290,20 +343,48 @@ class QRDecoder:
 
             # v1.2 跨帧渐进式搜索（slice_ms>0）：指纹门 + 跳重复主链 + 时间片兜底
             if self.slice_ms:
-                return self._decode_progressive(gray)
+                return self._offset_results(
+                    self._decode_progressive(gray), origin_x, origin_y)
 
             codes, ang = self._try_levels_with_rotation(gray)
             if codes:
-                return self._map_results_in_crop(codes, ang, gray.shape[:2],
-                                                 ox=0, oy=0, scale=1.0)
+                return self._offset_results(
+                    self._map_results_in_crop(codes, ang, gray.shape[:2],
+                                              ox=0, oy=0, scale=1.0),
+                    origin_x, origin_y)
 
             # 3) 轮廓矫正兜底：主链（直读/估角/90°）全灭后，找码面轮廓做
             #    带静区的透视矫正再解——歪斜+透视+静区缺失的帧靠这级救回。
-            return self._decode_rectify(gray)
+            return self._offset_results(
+                self._decode_rectify(gray), origin_x, origin_y)
 
         except Exception as e:
             print(f"[QRDecoder] 解码异常: {e}")
             return []
+
+    @staticmethod
+    def _offset_results(results: List[Dict[str, Any]], offset_x: int,
+                        offset_y: int) -> List[Dict[str, Any]]:
+        """把裁剪图坐标映射回原始帧坐标。"""
+        if not results:
+            return []
+        if not offset_x and not offset_y:
+            return results
+        mapped = []
+        for result in results:
+            item = dict(result)
+            bbox = item.get("bbox")
+            if bbox and len(bbox) == 4:
+                item["bbox"] = [bbox[0] + offset_x, bbox[1] + offset_y,
+                                bbox[2] + offset_x, bbox[3] + offset_y]
+            quad = item.get("quad")
+            if isinstance(quad, list) and len(quad) == 4:
+                item["quad"] = [
+                    [float(point[0]) + offset_x, float(point[1]) + offset_y]
+                    for point in quad
+                ]
+            mapped.append(item)
+        return mapped
 
     def _decode_rois(self, frame: np.ndarray, rois: list) -> List[Dict[str, Any]]:
         """对每个 ROI 裁剪放大后解码（含多角度重试），坐标映射回原图。"""
@@ -480,8 +561,30 @@ class QRDecoder:
         for c in results:
             bx1, by1, bx2, by2 = c["bbox"]
             if ang:
-                bx1, by1, bx2, by2 = self._unrotate_bbox(
-                    [bx1, by1, bx2, by2], ang, cw, ch)
+                corners = np.array(
+                    [[bx1, by1], [bx2, by1], [bx2, by2], [bx1, by2]],
+                    dtype=np.float32)
+                Minv = cv2.getRotationMatrix2D(
+                    (cw / 2.0, ch / 2.0), -float(ang), 1.0)
+                ones = np.ones((4, 1), dtype=np.float32)
+                back = (Minv @ np.hstack([corners, ones]).T).T
+                bx1 = float(np.clip(back[:, 0].min(), 0, cw))
+                by1 = float(np.clip(back[:, 1].min(), 0, ch))
+                bx2 = float(np.clip(back[:, 0].max(), 0, cw))
+                by2 = float(np.clip(back[:, 1].max(), 0, ch))
+                if bx2 <= bx1:
+                    bx2 = min(cw, bx1 + 1)
+                if by2 <= by1:
+                    by2 = min(ch, by1 + 1)
+                c["quad"] = (
+                    (back / scale) + [ox, oy]).astype(float).tolist()
+            else:
+                c["quad"] = [
+                    [ox + bx1 / scale, oy + by1 / scale],
+                    [ox + bx2 / scale, oy + by1 / scale],
+                    [ox + bx2 / scale, oy + by2 / scale],
+                    [ox + bx1 / scale, oy + by2 / scale],
+                ]
             c["bbox"] = [
                 ox + int(bx1 / scale),
                 oy + int(by1 / scale),
@@ -638,10 +741,12 @@ class QRDecoder:
                             return True
         return False
 
-    @staticmethod
-    def _tally_codes(codes, Minv, view_shape, ox: int, oy: int,
+    def _tally_codes(self, codes, Minv, view_shape, ox: int, oy: int,
                      scale: float, gray_shape, tallies: dict):
-        """把一个矫正命中的结果映回原图并计入投票（同内容同批只计一次）。"""
+        """把一个矫正命中的结果映回原图并计入投票（同内容同批只计一次）。
+
+        实例方法（原为 @staticmethod）：要访问 _delivered_contents 做已交付过滤。
+        """
         mapped = QRDecoder._map_warp_codes(codes, Minv, view_shape,
                                            ox, oy, scale, gray_shape)
         seen = set()
@@ -650,6 +755,8 @@ class QRDecoder:
             if content in seen:
                 continue
             seen.add(content)
+            if content in self._delivered_contents:
+                continue   # 本场景已交付过的码不再攒票/交付
             if content in tallies:
                 tallies[content][0] += 1
             else:
@@ -713,6 +820,8 @@ class QRDecoder:
             corners = np.array(
                 [[[x1, y1], [x2, y1], [x2, y2], [x1, y2]]], dtype=np.float32)
             back = cv2.perspectiveTransform(corners, Minv)[0]
+            r["quad"] = (
+                back / scale + [ox, oy]).astype(float).tolist()
             vx1 = float(np.clip(back[:, 0].min(), 0, vw))
             vy1 = float(np.clip(back[:, 1].min(), 0, vh))
             vx2 = float(np.clip(back[:, 0].max(), 0, vw))
@@ -795,6 +904,7 @@ class QRDecoder:
         self._tallies_px = {}
         self._search_done = False
         self._quick_tried = False  # 新场景重新跑一次快速主链
+        self._delivered_contents = {}  # 本场景已交付的码 content->[res]（防重复交付+列表/框快照源）
 
     def _decode_progressive(self, gray) -> List[Dict[str, Any]]:
         """
@@ -809,47 +919,81 @@ class QRDecoder:
         # 同画面主链刚失败过，重复跑纯浪费（难帧主链 ~1.4s/次）
         if not self._quick_tried:
             codes, ang = self._try_levels_with_rotation(gray)
-            self._quick_tried = True
+            self._quick_tried = True   # 静态下主链只跑一次（防每帧重复交付同码）
             if codes:
-                self._reset_search()
-                return self._map_results_in_crop(codes, ang, gray.shape[:2],
-                                                 ox=0, oy=0, scale=1.0)
+                # 主链命中不清票池：rectify 已交付/在攒的码保留（多码共存）
+                self._cursor = None
+                self._inner = None
+                self._search_done = False
+                self._rectify_rounds = 0
+                mapped = self._map_results_in_crop(codes, ang, gray.shape[:2],
+                                                   ox=0, oy=0, scale=1.0)
+                for res in mapped:      # 主链出的码也进交付快照（列表/框显示源）
+                    self._delivered_contents.setdefault(res["content"], []).append(res)
+                return mapped
 
         if self._search_done:
             return []   # 静态 + 整个搜索空间已榨干：跳过兜底
-        return self._decode_rectify_sliced(gray)
+        return self._decode_rectify_sliced(gray, fast=scene_changed)
 
-    def _decode_rectify_sliced(self, gray) -> List[Dict[str, Any]]:
+    def _decode_rectify_sliced(self, gray, fast: bool = False) -> List[Dict[str, Any]]:
         """
         时间片版的轮廓矫正兜底：视图顺序与 v1.1 完全一致（全帧 → 2x/3x
         LANCZOS → 36 裁区），但从游标续搜，超时存档返回而非丢弃进度。
         命中 ≥2 票短路；整个搜索空间走完才交付 1 票结果（等价 v1.1 跑满预算）。
+
+        fast=True（画面在动）：动态画面每帧都清空从头，大图 LANCZOS 每帧白烧，
+        改为走到访时才构造（惰性）；前置轮廓快算走 _rectify_view_sliced。
         """
         deadline = time.monotonic() + self.slice_ms / 1000.0
         H, W = gray.shape[:2]
-        views = [(gray, 0, 0, 1.0)]
-        for fx in (2, 3):
-            up = cv2.resize(gray, None, fx=fx, fy=fx,
-                            interpolation=cv2.INTER_LANCZOS4)
-            views.append((up, 0, 0, 1.0 / fx))
+
+        def _v1x():
+            return gray
+
+        def _v2x():
+            return cv2.resize(gray, None, fx=2, fy=2,
+                              interpolation=cv2.INTER_LANCZOS4)
+
+        def _v3x():
+            return cv2.resize(gray, None, fx=3, fy=3,
+                              interpolation=cv2.INTER_LANCZOS4)
+
+        # 惰性视图表：(构造函数, ox, oy, scale)——2x/3x 只在轮到时才 resize
+        views = [(_v1x, 0, 0, 1.0),
+                 (_v2x, 0, 0, 0.5),
+                 (_v3x, 0, 0, 1.0 / 3.0)]
         for y0 in (0, H // 4, H // 2, H * 3 // 4, H // 6, H // 3):
             for x0 in (0, W // 4, W // 2, W * 3 // 4, W // 6, W // 3):
-                views.append((gray[y0:y0 + 2 * H // 3, x0:x0 + 2 * W // 3],
-                              x0, y0, 1.0))
+                views.append((
+                    (lambda y0=y0, x0=x0:
+                     gray[y0:y0 + 2 * H // 3, x0:x0 + 2 * W // 3]),
+                    x0, y0, 1.0))
 
         start = self._cursor if self._cursor is not None else 0
         for i in range(start, len(views)):
-            view, ox, oy, scale = views[i]
+            make_view, ox, oy, scale = views[i]
+            view = make_view()
             if min(view.shape) < 90 or view.shape[1] > 2600:
                 continue
             self._cursor = i  # 当前卡在第 i 个视图（超时也留在这里）
             reason = self._rectify_view_sliced(
                 view, deadline, ox, oy, scale, gray.shape[:2],
-                self._tallies_px, self._inner if i == start else None)
+                self._tallies_px, self._inner if i == start else None,
+                fast=fast)
             if reason == "vote":
-                best = max(self._tallies_px.values(), key=lambda kv: kv[0])
-                self._reset_search()
-                return best[1]
+                best_key = max(self._tallies_px,
+                               key=lambda k: self._tallies_px[k][0])
+                result = self._tallies_px[best_key][1]
+                # 多码共存：只清已交付码的票，其他码的票保留继续攒；
+                # 游标重头（其余码的第 2 票要重新搜到它们的区域）
+                self._tallies_px.pop(best_key, None)
+                self._delivered_contents[best_key] = result   # content->[res] 快照（列表/框显示源）
+                self._cursor = None
+                self._inner = None
+                self._search_done = False
+                self._rectify_rounds = 0
+                return result
             if reason == "timeout":
                 return []      # 时间片到：游标已存，下帧续
             self._cursor = i + 1
@@ -858,48 +1002,79 @@ class QRDecoder:
                 return []
 
         # 整个搜索空间走完（v1.1 要烧满 5s 预算，这里靠跨帧累计且不冻屏）
-        self._search_done = True
         self._cursor = None
         self._inner = None
         if not self._tallies_px:
+            self._search_done = True   # 空票才算榨干
             return []
-        best = max(self._tallies_px.values(), key=lambda kv: kv[0])
-        result = best[1]
-        self._tallies_px = {}  # 已交付 → 清票，下一个物体从头开始
+        best_key = max(self._tallies_px, key=lambda k: self._tallies_px[k][0])
+        result = self._tallies_px[best_key][1]
+        self._tallies_px.pop(best_key, None)   # 只清已交付票，其余码继续攒
+        self._delivered_contents[best_key] = result
+        # 票池还有别的码在攒（且本轮没新增票）→ 下一轮继续搜；
+        # 连续走完全空间都没交付才标记榨干，防静止画面白烧 CPU
+        self._rectify_rounds += 1
+        if self._rectify_rounds >= 2:
+            self._search_done = True
         return result
 
     def _rectify_view_sliced(self, view, deadline, ox, oy, scale,
-                             gray_shape, tallies, inner_start):
+                             gray_shape, tallies, inner_start, fast: bool = False):
         """
         v1.1 _rectify_view 的断点续搜版：游标 (qi, mi, si, st)——st=项目内
         原子阶段号（单次 zbar）。时间片中断只存"下一个未跑阶段"，任何配置
         都不会被截断丢失。
 
         返回："vote"（≥2 票）| "timeout"（游标已存）| "done"（本视图搜完）
+
+        fast=True（画面在动）：找轮廓前置在半尺寸图 + 单小 kernel 上做
+        （成本 ~1/8；动态帧每帧反正清空从头，拿粗框快速轮转，最终精度
+        由静态后的精细搜索保证），四角坐标 ×2 映射回全尺寸。
         """
         if deadline and time.monotonic() > deadline:
             self._inner = inner_start or (0, 0, 0, 0)
             return "timeout"
 
-        # 找轮廓四角（与 v1.1 一致；面积降序，静止画面下顺序稳定）
+        # 找轮廓四角（面积降序，静止画面下顺序稳定）
         quads = []
-        for mode in (cv2.THRESH_BINARY_INV, cv2.THRESH_BINARY):
-            _, th = cv2.threshold(view, 0, 255, mode + cv2.THRESH_OTSU)
-            for kern in _RECTIFY_KERNELS:
+        if fast:
+            small = cv2.resize(view, None, fx=0.5, fy=0.5,
+                               interpolation=cv2.INTER_AREA)
+            for mode in (cv2.THRESH_BINARY_INV, cv2.THRESH_BINARY):
+                _, th = cv2.threshold(small, 0, 255, mode + cv2.THRESH_OTSU)
                 closed = cv2.morphologyEx(th, cv2.MORPH_CLOSE,
-                                          np.ones(kern, np.uint8))
+                                          np.ones((5, 15), np.uint8))
                 cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL,
                                            cv2.CHAIN_APPROX_SIMPLE)
                 for c in sorted(cnts, key=cv2.contourArea,
                                 reverse=True)[:_RECTIFY_TOP_CONTOURS]:
-                    if cv2.contourArea(c) < 1000:
+                    if cv2.contourArea(c) < 250:   # 面积阈值同比例（1000/4）
                         continue
                     box = cv2.boxPoints(cv2.minAreaRect(c)).astype(np.float32)
+                    box *= 2   # 半尺寸坐标 → 全尺寸
                     cx, cy = box[:, 0].mean(), box[:, 1].mean()
                     quad = box[np.argsort(
                         np.arctan2(box[:, 1] - cy, box[:, 0] - cx))]
                     k = int(np.argmin(quad[:, 0] + quad[:, 1]))
                     quads.append(np.roll(quad, -k, axis=0))
+        else:
+            for mode in (cv2.THRESH_BINARY_INV, cv2.THRESH_BINARY):
+                _, th = cv2.threshold(view, 0, 255, mode + cv2.THRESH_OTSU)
+                for kern in _RECTIFY_KERNELS:
+                    closed = cv2.morphologyEx(th, cv2.MORPH_CLOSE,
+                                              np.ones(kern, np.uint8))
+                    cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL,
+                                               cv2.CHAIN_APPROX_SIMPLE)
+                    for c in sorted(cnts, key=cv2.contourArea,
+                                    reverse=True)[:_RECTIFY_TOP_CONTOURS]:
+                        if cv2.contourArea(c) < 1000:
+                            continue
+                        box = cv2.boxPoints(cv2.minAreaRect(c)).astype(np.float32)
+                        cx, cy = box[:, 0].mean(), box[:, 1].mean()
+                        quad = box[np.argsort(
+                            np.arctan2(box[:, 1] - cy, box[:, 0] - cx))]
+                        k = int(np.argmin(quad[:, 0] + quad[:, 1]))
+                        quads.append(np.roll(quad, -k, axis=0))
         if not quads:
             return "done"
         if deadline and time.monotonic() > deadline:

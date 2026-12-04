@@ -31,10 +31,12 @@ import time
 from typing import Optional
 
 import numpy as np
+import cv2
 from PyQt6.QtCore import QThread, pyqtSignal, QMutex
 
 from vision.detector import Detector
 from vision.qr_decoder import QRDecoder
+from vision.decode_thread import DecodeThread
 
 
 class DepthWorker(QThread):
@@ -62,9 +64,13 @@ class DepthWorker(QThread):
     # 注意：信号必须定义为类属性，不能在 __init__ 中定义
     frame_ready = pyqtSignal(np.ndarray)              # RGB BGR 帧：当有新的 RGB 图像帧时发射
     depth_frame_ready = pyqtSignal(np.ndarray)        # 深度帧（16UC1 mm）：当有新的深度图像帧时发射
+    binary_frame_ready = pyqtSignal(np.ndarray)       # YOLO框内 Otsu 黑白结果（仅预览）
     detections_ready = pyqtSignal(list)               # YOLO 检测结果（含 depth_mm）：当检测完成后发射
     qr_results_ready = pyqtSignal(list)               # 二维码解码结果：当二维码解码完成后发射
     fps_updated = pyqtSignal(float)                   # 实时 FPS：定期发射当前帧率
+    decode_stats_ready = pyqtSignal(int)              # 解码尝试累计次数：定期发射（UI 验证解码在跑）
+    delivered_ready = pyqtSignal(list)              # 本场景已交付码快照（列表/预览框显示源）
+    scan_task_expired = pyqtSignal(str)             # 任务级扫码 ROI 超时（task_id）
     error_occurred = pyqtSignal(str)                  # 错误信息：当发生错误时发射
 
     # ROS2 话题常量：定义要订阅的深度相机话题
@@ -114,6 +120,22 @@ class DepthWorker(QThread):
         self._qr_interval = 1         # 二维码解码间隔：每隔几帧解码一次
         self._frame_count = 0         # 帧计数器：记录已处理的帧数
         self._last_detections = []    # 最近一次检测结果：供 QR 解码匹配使用
+        self._last_infer_frame = None  # 与 _last_detections 同一次推理的帧引用（颜色标定裁剪用）
+        self._detect_region = None    # 检测区域归一化 [x1,y1,x2,y2]，None=全画面
+        self._scan_default_region = None  # 默认扫码区域；None 时跟随检测区域
+        self._scan_task_id = None         # 当前动态扫码任务编号
+        self._scan_task_mode = "dynamic"  # 任务模式：dynamic/default
+        self._scan_roi_px = None          # 动态扫码区域（原始图像像素 xyxy）
+        self._scan_deadline = None        # 动态扫码任务单调时钟截止时间
+        self._auto_scan_roi_px = None     # C1检测映射生成的自动扫码区域
+        self._auto_scan_token = None      # 自动 ROI 代次
+        self._last_frame_size = None      # 最近 RGB 帧尺寸 (width, height)
+
+        # 解码独立线程（submit 帧给 DecodeThread；信号中继保持外部连接不变）
+        self._decode_thread = DecodeThread(self._qr_decoder)
+        self._decode_thread.qr_results_ready.connect(self.qr_results_ready)
+        self._decode_thread.decode_stats_ready.connect(self.decode_stats_ready)
+        self._decode_thread.delivered_ready.connect(self.delivered_ready)
 
         # 运行控制
         self._running = False     # 线程运行标志：False=停止，True=运行中
@@ -169,6 +191,60 @@ class DepthWorker(QThread):
         self._inference_interval = max(1, interval)  # 至少为 1
         self._mutex.unlock()
 
+    def set_detect_region(self, region):
+        """检测区域（归一化 [x1,y1,x2,y2]，None=全画面）。"""
+        self._mutex.lock()
+        self._detect_region = list(region) if region else None
+        self._mutex.unlock()
+
+    def set_default_scan_region(self, region):
+        """设置本相机默认扫码区域；None 表示跟随检测区域。"""
+        self._mutex.lock()
+        self._scan_default_region = list(region) if region else None
+        self._mutex.unlock()
+
+    def set_scan_task(self, task_id: str, roi_xyxy=None, deadline=None,
+                      roi_mode: str = "dynamic"):
+        """绑定任务级扫码 ROI；None 表示使用本相机默认扫码区域。"""
+        self._mutex.lock()
+        self._scan_task_id = str(task_id) if task_id else None
+        self._scan_task_mode = roi_mode if roi_mode in ("dynamic", "default") else "dynamic"
+        self._scan_roi_px = list(roi_xyxy) if roi_xyxy else None
+        self._scan_deadline = deadline
+        self._mutex.unlock()
+
+    def clear_scan_task(self, task_id=None):
+        """任务结束后清理动态 ROI；task_id 匹配时才清理，避免串任务。"""
+        self._mutex.lock()
+        if task_id is None or self._scan_task_id == str(task_id):
+            self._scan_task_id = None
+            self._scan_task_mode = "dynamic"
+            self._scan_roi_px = None
+            self._scan_deadline = None
+        self._mutex.unlock()
+
+    def set_auto_scan_roi(self, roi_xyxy, token=None):
+        """设置 C1 检测映射生成的扫码区域，不覆盖手动默认区域。"""
+        self._mutex.lock()
+        self._auto_scan_roi_px = list(roi_xyxy) if roi_xyxy else None
+        self._auto_scan_token = token
+        self._mutex.unlock()
+
+    def clear_auto_scan_roi(self, token=None):
+        """清除自动映射 ROI；token 匹配时才清除。"""
+        self._mutex.lock()
+        if token is None or self._auto_scan_token == token:
+            self._auto_scan_roi_px = None
+            self._auto_scan_token = None
+        self._mutex.unlock()
+
+    def frame_size(self):
+        """返回最近 RGB 帧尺寸 (width, height)，尚无帧时返回 None。"""
+        self._mutex.lock()
+        size = self._last_frame_size
+        self._mutex.unlock()
+        return size
+
     def set_qr_enabled(self, enabled: bool):
         """
         启用/禁用二维码解码功能
@@ -182,6 +258,7 @@ class DepthWorker(QThread):
         self._mutex.lock()
         self._qr_enabled = enabled
         self._mutex.unlock()
+        self._decode_thread.set_enabled(enabled)
 
     def set_qr_interval(self, interval: int):
         """
@@ -229,6 +306,15 @@ class DepthWorker(QThread):
         self._mutex.lock()
         self._inference_enabled = False
         self._mutex.unlock()
+
+    def last_infer_data(self):
+        """
+        最近一次推理的 (frame, detections)——两者来自同一次推理调用。
+
+        用途：颜色标定存样本时保证裁剪帧与检测框同源，避免错位。
+        未做过推理时返回 (None, [])。
+        """
+        return self._last_infer_frame, list(self._last_detections or [])
 
     # ============ ROS2 回调函数 ============
     # ROS2 使用发布-订阅模型：
@@ -295,6 +381,69 @@ class DepthWorker(QThread):
             self._frame_lock.unlock()
         except Exception:
             pass  # 转换失败时静默处理
+
+    # ============ 框内精测（贴合斜放物体的旋转矩形） ============
+
+    @staticmethod
+    def _refine_box(roi: "np.ndarray"):
+        """
+        在 YOLO bbox 内用 HSV 标定前景精测物体；未配置时回退 Otsu。
+
+        返回：
+            (boxPoints 或 None, 旋转矩形面积或 None, 主轴角或 None, 黑白前景图)。
+            黑白前景图始终返回，供 GUI 二值化结果预览；精测失败不影响预览。
+        """
+        from vision.binary_calibration import get_binary_calibration_store
+
+        box_area = roi.shape[0] * roi.shape[1]
+        store = get_binary_calibration_store()
+        fg, _source = store.build_mask(roi)
+        if fg is None:
+            return None, None, None, np.zeros(roi.shape[:2], dtype=np.uint8)
+        contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return None, None, None, fg
+        c = max(contours, key=cv2.contourArea)
+        area = cv2.contourArea(c)
+        if area <= 64:
+            return None, None, None, fg
+
+        # 主轮廓之外还有方块边缘的零散白点：把与主轮廓足够接近的碎片
+        # 一并交给 minAreaRect，避免旋转框只框住中间连续区域。
+        main_rect = cv2.minAreaRect(c)
+        if main_rect[1][0] <= 1 or main_rect[1][1] <= 1:
+            return None, None, None, fg
+        main_points = c.reshape(-1, 2).astype(np.float32)
+        gap_limit = float(store.get_connect_gap_px())
+        merged_points = [main_points]
+        if gap_limit > 0:
+            for other in contours:
+                if other is c:
+                    continue
+                other_points = other.reshape(-1, 2).astype(np.float32)
+                if other_points.size == 0:
+                    continue
+                step = max(1, len(other_points) // 64)
+                sampled = other_points[::step]
+                distances = [
+                    abs(float(cv2.pointPolygonTest(
+                        c, (float(x), float(y)), True)))
+                    for x, y in sampled
+                ]
+                if distances and min(distances) <= gap_limit:
+                    merged_points.append(other_points)
+
+        rect = cv2.minAreaRect(np.vstack(merged_points))
+        if rect[1][0] > 1 and rect[1][1] > 1:
+            pts = cv2.boxPoints(rect)
+            # 主轴角归一化 0~90：cv2 角度域 [-90,0)，取长轴与 X 轴夹角
+            w_r, h_r = rect[1]
+            ang = abs(rect[2])
+            if w_r < h_r:  # 短边做首边时，主轴=另一边，角差 90
+                ang = 90.0 - ang
+            ang = ang % 90.0  # 方块无方向性：0~90 足够
+            return pts, rect[1][0] * rect[1][1], ang, fg
+        return None, None, None, fg
 
     # ============ 深度值读取 ============
 
@@ -388,14 +537,16 @@ class DepthWorker(QThread):
             通常在页面关闭或切换时调用。
 
         工作流程：
-            1. 设置 _running = False，通知主循环退出
-            2. 等待线程结束（最多等待 3 秒）
-            3. 销毁 ROS2 节点，释放资源
+            1. 先停解码线程（它还持着 decoder 在烧时间片）
+            2. 设置 _running = False，通知主循环退出
+            3. 等待线程结束（最多等待 3 秒）
+            4. 销毁 ROS2 节点，释放资源
 
         注意：
             - 使用 wait(3000) 等待线程结束，避免资源泄漏
             - 如果线程在 3 秒内未结束，会强制继续执行（可能有问题）
         """
+        self._decode_thread.stop()  # 解码线程先行退出（幂等）
         self._mutex.lock()
         self._running = False  # 通知主循环退出
         self._mutex.unlock()
@@ -456,17 +607,18 @@ class DepthWorker(QThread):
         # 创建 ROS2 节点
         # 节点是 ROS2 的基本通信单元，每个节点可以发布/订阅话题
         self._node = Node("depth_worker_node")  # 节点名称：depth_worker_node
+        self._decode_thread.start()   # 解码独立线程随 worker 一起启动（重复 start 无害）
 
         # 创建 CvBridge 对象
         # CvBridge 用于在 ROS2 Image 消息和 OpenCV 图像之间转换
         self._bridge = CvBridge()
 
         # 创建 QoS（Quality of Service）配置
-        # QoS 决定了消息传递的可靠性、持久性等特性
-        # 对于实时相机流，通常使用 BEST_EFFORT + VOLATILE
+        # 必须 RELIABLE：HP60C 发布者是 RELIABLE，订成 BEST_EFFORT
+        # 实测 6s 只收到 1 帧（0.17fps），RELIABLE 则稳定 13.5fps
         qos = QoSProfile(
-            depth=1,  # 队列深度：只保留最新 1 条消息（避免延迟）
-            reliability=ReliabilityPolicy.BEST_EFFORT,  # 尽力交付：不保证送达，但延迟低
+            depth=10,  # 队列深度：与 cs.py 实测一致
+            reliability=ReliabilityPolicy.RELIABLE,  # 与发布者匹配，否则几乎收不到帧
             durability=DurabilityPolicy.VOLATILE,  # 易失性：新订阅者不会收到历史消息
         )
 
@@ -504,8 +656,14 @@ class DepthWorker(QThread):
             qr_enabled = self._qr_enabled
             inf_interval = self._inference_interval
             qr_interval = self._qr_interval
+            region = self._detect_region
+            default_scan_region = self._scan_default_region
+            scan_task_id = self._scan_task_id
+            scan_task_mode = self._scan_task_mode
+            scan_roi_px = self._scan_roi_px
+            scan_deadline = self._scan_deadline
+            auto_scan_roi_px = self._auto_scan_roi_px
             self._mutex.unlock()
-
             # 检查运行标志，如果为 False 则退出循环
             if not running:
                 break
@@ -537,6 +695,9 @@ class DepthWorker(QThread):
 
             # 帧计数器加 1
             self._frame_count += 1
+            self._mutex.lock()
+            self._last_frame_size = (rgb.shape[1], rgb.shape[0])
+            self._mutex.unlock()
 
             # 发射 RGB 和深度帧到主线程（节流：最多 ~20 FPS，避免 GUI 事件队列堆积）
             now_ts = time.perf_counter()
@@ -551,33 +712,129 @@ class DepthWorker(QThread):
             should_infer = inference_enabled and (self._frame_count % inf_interval == 0)
             detections = []
 
+            # 检测区域（归一化 → 像素框）：整帧推理后只保留中心点在区域内的框。
+            # 不能裁剪后推理——板上实测 BPU 模型对裁剪视图 0 输出（详见 worker.py 注释）。
+            region_px = None
+            if region:
+                fh, fw = rgb.shape[:2]
+                rx1 = max(0, min(fw - 2, int(region[0] * fw)))
+                ry1 = max(0, min(fh - 2, int(region[1] * fh)))
+                rx2 = max(rx1 + 1, min(fw, int(region[2] * fw)))
+                ry2 = max(ry1 + 1, min(fh, int(region[3] * fh)))
+                region_px = (rx1, ry1, rx2, ry2)
+
+            scan_bounds = None
+            if scan_task_id and scan_deadline and time.monotonic() >= scan_deadline:
+                self.clear_scan_task(scan_task_id)
+                self.scan_task_expired.emit(str(scan_task_id))
+                scan_task_id = None
+                scan_roi_px = None
+            if scan_task_id and scan_task_mode == "dynamic" and scan_roi_px:
+                fh, fw = rgb.shape[:2]
+                sx1, sy1, sx2, sy2 = [int(v) for v in scan_roi_px]
+                sx1 = max(0, min(sx1, fw - 1))
+                sy1 = max(0, min(sy1, fh - 1))
+                sx2 = max(sx1 + 1, min(sx2, fw))
+                sy2 = max(sy1 + 1, min(sy2, fh))
+                scan_bounds = (sx1, sy1, sx2, sy2)
+            elif auto_scan_roi_px:
+                fh, fw = rgb.shape[:2]
+                sx1, sy1, sx2, sy2 = [int(v) for v in auto_scan_roi_px]
+                sx1 = max(0, min(sx1, fw - 1))
+                sy1 = max(0, min(sy1, fh - 1))
+                sx2 = max(sx1 + 1, min(sx2, fw))
+                sy2 = max(sy1 + 1, min(sy2, fh))
+                scan_bounds = (sx1, sy1, sx2, sy2)
+            if scan_bounds is None and default_scan_region:
+                fh, fw = rgb.shape[:2]
+                sx1 = max(0, min(fw - 2, int(default_scan_region[0] * fw)))
+                sy1 = max(0, min(fh - 2, int(default_scan_region[1] * fh)))
+                sx2 = max(sx1 + 1, min(fw, int(default_scan_region[2] * fw)))
+                sy2 = max(sy1 + 1, min(fh, int(default_scan_region[3] * fh)))
+                scan_bounds = (sx1, sy1, sx2, sy2)
+
             if should_infer and self._detector:
-                # 执行 YOLO 推理
-                # infer() 方法接收 RGB 图像，返回检测结果列表
+                # 执行 YOLO 推理（整帧；区域只做结果过滤）
                 detections = self._detector.infer(
                     rgb,
                     conf_threshold=self._conf_threshold,
                     iou_threshold=self._iou_threshold,
                 )
+                # 区域过滤：框中心在区域内才保留（框边可越界，中心出界即丢）
+                if region_px:
+                    rx1, ry1, rx2, ry2 = region_px
+                    detections = [
+                        d for d in detections
+                        if d.get("bbox") and len(d["bbox"]) == 4
+                        and rx1 <= (d["bbox"][0] + d["bbox"][2]) / 2 <= rx2
+                        and ry1 <= (d["bbox"][1] + d["bbox"][3]) / 2 <= ry2
+                    ]
 
                 # 为每个检测结果添加深度值
                 # YOLO 只检测 RGB 图像，不包含深度信息
                 # bbox 在 RGB 坐标系，read_depth_center 会按 RGB/深度分辨率比例缩放
+                binary_frame = np.zeros_like(rgb)
                 for det in detections:
                     bbox = det.get("bbox", [])  # 获取边界框坐标 [x1, y1, x2, y2]
                     det["depth_mm"] = self.read_depth_center(depth, bbox, rgb.shape)
+                    # 深度模式专属：框内 HSV 中位数（颜色判断依据）+ 框像素面积
+                    x1, y1, x2, y2 = [int(v) for v in bbox]
+                    h, w = rgb.shape[:2]
+                    x1, y1 = max(0, min(x1, w - 1)), max(0, min(y1, h - 1))
+                    x2, y2 = max(x1 + 1, min(x2, w)), max(y1 + 1, min(y2, h))
+                    roi = rgb[y1:y2, x1:x2]
+                    if roi.size:
+                        # 帧是 bgr8 → 用 BGR2HSV（与样本 extract_hsv 同口径，
+                        # 否则色相偏移导致颜色分类对不上）
+                        hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+                        hm, sm, vm = np.median(hsv_roi[..., 0]), np.median(hsv_roi[..., 1]), np.median(hsv_roi[..., 2])
+                        det["hsv"] = f"{int(hm)},{int(sm)},{int(vm)}"
+                        det["px_area"] = (x2 - x1) * (y2 - y1)
+                        # 精测：框内 Otsu + 最大轮廓 + minAreaRect（贴合斜放物体）
+                        # 成功时 box_rot=全帧坐标4顶点、px_area=旋转矩形面积；
+                        # 分割失败（轮廓≈整框）时保持 AABB 面积、无 box_rot
+                        rot, area, ang, binary_roi = self._refine_box(roi)
+                        if binary_roi is not None:
+                            binary_frame[y1:y2, x1:x2] = cv2.cvtColor(
+                                binary_roi, cv2.COLOR_GRAY2BGR)
+                        if rot is not None:
+                            det["box_rot"] = (rot + [x1, y1]).astype(int).tolist()
+                            det["px_area"] = int(area)
+                            det["angle"] = ang  # 归一化主轴角 0~90（0=正放）
+                    else:
+                        det["hsv"] = "N/A"
+                        det["px_area"] = 0
 
                 # 保存最近一次检测结果（供 QR 解码匹配使用）
                 self._last_detections = detections
+                # 同一次推理的帧引用一并冻结：标定存样本时框+帧同源
+                # （帧对象由回调整体替换、不会原地改，持引用安全）
+                self._last_infer_frame = rgb
 
                 # 发射检测结果到主线程
                 self.detections_ready.emit(detections)
+                self.binary_frame_ready.emit(binary_frame)
 
-                # 二维码解码（可选）：有检测框时优先 ROI 裁剪放大解码，失败再整帧
-                if qr_enabled and self._frame_count % qr_interval == 0:
-                    rois = [d.get("bbox") for d in detections if d.get("bbox")]
-                    qr_results = self._qr_decoder.decode(rgb, rois=rois)
-                    self.qr_results_ready.emit(qr_results)
+            # 二维码解码（与推理完全分开——检测关着照样解码）：有检测框时优先 ROI，失败再整帧
+            # 解码在独立线程跑（DecodeThread）：预览满帧率，不再被 600ms 时间片拖累
+            if qr_enabled and self._frame_count % qr_interval == 0:
+                rois = []
+                for det in detections:
+                    bbox = det.get("bbox")
+                    if not bbox or len(bbox) != 4:
+                        continue
+                    cx = (bbox[0] + bbox[2]) / 2
+                    cy = (bbox[1] + bbox[3]) / 2
+                    if scan_bounds and not (
+                        scan_bounds[0] <= cx <= scan_bounds[2]
+                        and scan_bounds[1] <= cy <= scan_bounds[3]
+                    ):
+                        continue
+                    rois.append(list(bbox))
+                if scan_bounds and not rois:
+                    rois = [list(scan_bounds)]
+                self._decode_thread.submit(
+                    rgb.copy(), rois, scan_bounds, scan_task_id)
 
             # 计算 FPS（每秒帧数）
             # 使用最近 1 秒内的时间戳数量来估算 FPS
@@ -596,6 +853,7 @@ class DepthWorker(QThread):
             # 终端不再每秒刷帧日志（用户要求：只显示关键事件）
 
         # 循环退出后的清理工作
+        self._decode_thread.stop()   # 解码线程一起收工（幂等）
         if self._node:
             self._node.destroy_node()  # 销毁 ROS2 节点
             self._node = None

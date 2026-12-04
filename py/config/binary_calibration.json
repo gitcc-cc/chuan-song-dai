@@ -1,0 +1,193 @@
+{
+  "version": 2,
+  "groups": {
+    "include": {
+      "ranges": [
+        {
+          "id": "range_6611034f28",
+          "sample_image": "binary_samples/imgs/range_6611034f28.png",
+          "h": [
+            0,
+            179
+          ],
+          "s": [
+            0,
+            255
+          ],
+          "v": [
+            73,
+            240
+          ]
+        },
+        {
+          "id": "range_e5fb8dc24e",
+          "sample_image": "binary_samples/imgs/range_e5fb8dc24e.png",
+          "h": [
+            106,
+            76
+          ],
+          "s": [
+            0,
+            158
+          ],
+          "v": [
+            119,
+            255
+          ]
+        },
+        {
+          "id": "range_ae1ced7f5e",
+          "sample_image": "binary_samples/imgs/range_ae1ced7f5e.png",
+          "h": [
+            30,
+            11
+          ],
+          "s": [
+            0,
+            212
+          ],
+          "v": [
+            50,
+            209
+          ]
+        }
+      ]
+    },
+    "exclude": {
+      "ranges": [
+        {
+          "id": "range_34f66fafe0",
+          "sample_image": "binary_samples/imgs/range_34f66fafe0.png",
+          "h": [
+            65,
+            95
+          ],
+          "s": [
+            15,
+            51
+          ],
+          "v": [
+            52,
+            105
+          ]
+        },
+        {
+          "id": "range_0915ba68ba",
+          "sample_image": "binary_samples/imgs/range_0915ba68ba.png",
+          "h": [
+            36,
+            115
+          ],
+          "s": [
+            13,
+            45
+          ],
+          "v": [
+            46,
+            93
+          ]
+        },
+        {
+          "id": "range_def68aae9f",
+          "sample_image": "binary_samples/imgs/range_def68aae9f.png",
+          "h": [
+            52,
+            127
+          ],
+          "s": [
+            21,
+            111
+          ],
+          "v": [
+            46,
+            86
+          ]
+        },
+        {
+          "id": "range_42dc5b19a8",
+          "sample_image": "binary_samples/imgs/range_42dc5b19a8.png",
+          "h": [
+            169,
+            163
+          ],
+          "s": [
+            6,
+            185
+          ],
+          "v": [
+            63,
+            106
+          ]
+        },
+        {
+          "id": "range_eb74cfcb42",
+          "sample_image": "binary_samples/imgs/range_eb74cfcb42.png",
+          "h": [
+            176,
+            163
+          ],
+          "s": [
+            0,
+            102
+          ],
+          "v": [
+            61,
+            200
+          ]
+        },
+        {
+          "id": "range_7459b9d20e",
+          "sample_image": "binary_samples/imgs/range_7459b9d20e.png",
+          "h": [
+            0,
+            179
+          ],
+          "s": [
+            0,
+            51
+          ],
+          "v": [
+            46,
+            175
+          ]
+        },
+        {
+          "id": "range_2a497c225e",
+          "sample_image": "binary_samples/imgs/range_2a497c225e.png",
+          "h": [
+            80,
+            44
+          ],
+          "s": [
+            1,
+            86
+          ],
+          "v": [
+            68,
+            209
+          ]
+        },
+        {
+          "id": "range_50b6fcfa27",
+          "sample_image": "binary_samples/imgs/range_50b6fcfa27.png",
+          "h": [
+            80,
+            44
+          ],
+          "s": [
+            1,
+            86
+          ],
+          "v": [
+            68,
+            209
+          ]
+        }
+      ]
+    }
+  },
+  "settings": {
+    "fallback_otsu": true,
+    "connect_gap_px": 0
+  }
+}

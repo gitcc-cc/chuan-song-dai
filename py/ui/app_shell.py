@@ -29,7 +29,6 @@
 
 【页面列表】
 - 传送带控制页 (ConveyorPage) - 控制传送带电机
-- 相机识别页 (CameraPage) - 单摄像头 YOLO 识别
 - 产线控制页 (ProductionPage) - 多槽位生产线控制
 """
 import os
@@ -41,9 +40,12 @@ from PyQt6.QtGui import QIcon
 
 from ui.sidebar import Sidebar
 from ui.pages.conveyor_page import ConveyorPage
-from ui.pages.camera_page import CameraPage
+
 from ui.pages.production_page import ProductionPage
 from core.config import get_config
+from core.config import get_production_config
+from core.mqtt_shared import get_shared_mqtt
+from vision.production_manager import get_production_manager
 
 # 图标路径常量
 # _BASE_DIR: 项目根目录（py/ 的上级目录）
@@ -141,6 +143,13 @@ class AppShell(QMainWindow):
         self._pages = {}  # 字典：{'页面ID': 页面对象}
         self._register_pages()
 
+        # MQTT/视觉任务属于应用级服务，不依赖产线页面是否打开。
+        self.production_manager = get_production_manager()
+        self.production_manager.bind_mqtt(get_shared_mqtt())
+        model_path = get_production_config().get("model_path", "")
+        if model_path:
+            self.production_manager.load_model_async(model_path)
+
         # 恢复上次保存的窗口状态（窗口大小、侧边栏状态等）
         self._restore_state()
 
@@ -168,21 +177,13 @@ class AppShell(QMainWindow):
         # 加载传送带页面的图标文件
         conveyor_icon = os.path.join(_ICON_DIR, "chuansongdai.png")
         # 注册页面：ID="conveyor"，图标为自定义图片
-        self._add_page("conveyor", conveyor, "传送带控制", conveyor_icon)
-
-        # ---- 相机识别页 ----
-        # 创建相机识别页面实例
-        camera = CameraPage()
-        # 加载相机页面的图标文件
-        camera_icon = os.path.join(_ICON_DIR, "xiaagnji.png")
-        # 注册页面：ID="camera"，图标为自定义图片
-        self._add_page("camera", camera, "相机识别", camera_icon)
+        self._add_page("conveyor", conveyor, "产线控制中心", conveyor_icon)
 
         # ---- 产线控制页 ----
         # 创建产线控制页面实例
         production = ProductionPage()
         # 注册页面：ID="production"，图标使用 FontAwesome 图标名（非图片文件）
-        self._add_page("production", production, "产线控制", "fa5s.industry")
+        self._add_page("production", production, "相机界面", "fa5s.industry")
 
         # 设置默认显示第一个页面（传送带控制）
         # setCurrentIndex(0) 显示索引为0的第一个页面

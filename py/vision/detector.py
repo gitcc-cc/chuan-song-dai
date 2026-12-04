@@ -33,21 +33,11 @@ from typing import List, Dict, Any, Optional
 
 import numpy as np
 
-# 尝试导入 PyTorch，用于 GPU 加速
-# 如果导入失败，_HAS_TORCH 会设为 False，后续会使用 CPU
-try:
-    import torch
-    _HAS_TORCH = True
-except ImportError:
-    _HAS_TORCH = False
-
-# 尝试导入 ultralytics YOLO 库
-# 这是 YOLO 模型的官方实现库
-try:
-    from ultralytics import YOLO
-    _HAS_ULTRALYTICS = True
-except ImportError:
-    _HAS_ULTRALYTICS = False
+# torch / ultralytics 绝不放在模块顶部导入：
+# 板上实测 torch 导入链 ~9 秒，是"打开软件第一次很慢"的元凶。
+# - .bin BPU 路径（板上生产路径）完全不需要 torch/ultralytics
+# - .pt 路径在 load() 里才按需 import ultralytics
+# - CUDA 探测只在 torch 已被本进程导入时进行（sys.modules 探测，绝不主动 import）
 
 
 class Detector:
@@ -110,9 +100,11 @@ class Detector:
             - 模型加载可能需要几秒钟，取决于模型大小和磁盘速度
             - GPU 加速需要安装 CUDA 和对应的 PyTorch 版本
         """
-        # ultralytics 未安装时不 raise（BPU/无 YOLO 环境下 GUI 照常起，
-        # infer() 返回空，扫码等功能不受影响）
-        self.available = _HAS_ULTRALYTICS
+        # 乐观置 True：.pt 加载时才懒验证 ultralytics 是否可用，
+        # BPU(.bin)/共享模型路径不依赖它
+        self.available = True
+        # 设备是否为自动探测（load(.pt) 拉起 torch 后需要重探一次 CUDA）
+        self._device_auto = device is None
 
         # 保存模型路径，用于后续加载
         self.model_path = model_path
@@ -153,9 +145,13 @@ class Detector:
             - GPU 推理速度通常比 CPU 快 10-100 倍
             - 如果没有 GPU，CPU 也可以正常工作，只是较慢
         """
-        # 检查 PyTorch 是否可用且 CUDA 是否可用
-        if _HAS_TORCH and torch.cuda.is_available():
-            return "cuda:0"  # 使用第一个 NVIDIA GPU
+        # torch 懒探测：只有已被本进程导入（如 ultralytics 拉起）才查 CUDA。
+        # 启动链绝不 import torch —— 实测 ~9 秒，会冻结主线程。
+        import sys
+        if "torch" in sys.modules:
+            import torch
+            if torch.cuda.is_available():
+                return "cuda:0"  # 使用第一个 NVIDIA GPU
         return "cpu"  # 回退到 CPU
 
     @property
@@ -244,12 +240,21 @@ class Detector:
             print(f"[Detector] BPU 模型已加载: {model_path}")
             return True
 
-        # 加载 YOLO 模型（这会从磁盘读取模型文件）
-        if not self.available:
+        # 加载 YOLO 模型（.pt → ultralytics 懒加载，其导入链含 torch ~9s）
+        try:
+            from ultralytics import YOLO
+        except ImportError:
             print("[Detector] 警告: ultralytics 未安装，无法加载 .pt 模型")
+            self.available = False
             return []
+        self.available = True
         self.model = YOLO(model_path)
-        
+
+        # ultralytics 此时已拉起 torch → 设备若是自动选的，重探一次 CUDA
+        # （__init__ 时 torch 还没导入，_auto_device 只能给 cpu）
+        if self._device_auto:
+            self._device = self._auto_device()
+
         # 将模型移动到指定设备（GPU 或 CPU）
         self.model.to(self._device)
         

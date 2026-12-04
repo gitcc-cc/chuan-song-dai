@@ -32,6 +32,7 @@ from PyQt6.QtCore import QThread, pyqtSignal, QMutex
 from vision.camera import BaseCamera
 from vision.detector import Detector
 from vision.qr_decoder import QRDecoder
+from vision.decode_thread import DecodeThread
 
 
 class InferenceWorker(QThread):
@@ -69,6 +70,9 @@ class InferenceWorker(QThread):
     # 每个元素是字典，包含 type、data、bbox 等
 
     fps_updated = pyqtSignal(float)                   # 实时 FPS
+    decode_stats_ready = pyqtSignal(int)              # 解码累计次数（每0.5s上报，验证解码在跑）
+    delivered_ready = pyqtSignal(list)              # 本场景已交付码快照（列表/预览框显示源）
+    scan_task_expired = pyqtSignal(str)             # 任务级扫码 ROI 超时（task_id）
     # 每 0.5 秒发射一次当前帧率，用于 GUI 显示
 
     error_occurred = pyqtSignal(str)                  # 错误信息
@@ -101,11 +105,26 @@ class InferenceWorker(QThread):
         self._inference_interval = 1     # 推理间隔（帧取模），1=每帧推理，N=每 N 帧推理 1 次
         self._qr_interval = 1            # 二维码解码间隔（帧取模）
         self._frame_count = 0            # 已读取的帧计数器，用于取模判断
+        self._detect_region = None       # 检测区域归一化 [x1,y1,x2,y2]，None=全画面
+        self._scan_default_region = None  # 默认扫码区域；None 时跟随检测区域
+        self._scan_task_id = None         # 当前动态扫码任务编号
+        self._scan_task_mode = "dynamic"  # 任务模式：dynamic/default
+        self._scan_roi_px = None          # 动态扫码区域（原始图像像素 xyxy）
+        self._scan_deadline = None        # 动态扫码任务单调时钟截止时间
+        self._auto_scan_roi_px = None     # C1检测映射到本相机的自动扫码区域
+        self._auto_scan_token = None      # 自动 ROI 代次，旧检测结果不可覆盖新结果
+        self._last_frame_size = None      # 最近一帧原始尺寸 (width, height)
         self._mutex = QMutex()           # 互斥锁，保护上述共享变量
 
         # ==================== FPS 统计 ====================
         self._frame_times = []       # 存储最近 1 秒内每帧的时间戳
         self._last_fps_emit = 0      # 上次发射 FPS 信号的时间，用于控制发射频率
+
+        # 解码独立线程（submit 帧给 DecodeThread；信号中继保持外部连接不变）
+        self._decode_thread = DecodeThread(self._qr_decoder)
+        self._decode_thread.qr_results_ready.connect(self.qr_results_ready)
+        self._decode_thread.decode_stats_ready.connect(self.decode_stats_ready)
+        self._decode_thread.delivered_ready.connect(self.delivered_ready)
 
     # ==================== 配置方法 ====================
     # 这些方法在主线程调用，修改线程内的参数，内部使用 QMutex 保证线程安全
@@ -157,20 +176,74 @@ class InferenceWorker(QThread):
         """
         设置推理间隔（帧取模）
 
-        参数：
+        参数:
             interval: 推理间隔帧数，必须 >= 1
                       1 = 每帧都推理（最频繁，CPU/GPU 负载最高）
                       2 = 每 2 帧推理 1 次
                       5 = 每 5 帧推理 1 次（适合高分辨率或慢速场景）
 
-        原理：
+        原理:
             主循环每读取一帧，frame_count 加 1
             当 frame_count % interval == 0 时才执行推理
-            这样可以在帧率和推理频率之间做权衡
+            这样可以在帧率和推理频率之间做出权衡
         """
         self._mutex.lock()                          # 加锁，防止与 run() 中的读取冲突
         self._inference_interval = max(1, interval)  # 确保最小值为 1
         self._mutex.unlock()                        # 解锁
+
+    def set_detect_region(self, region):
+        """检测区域（归一化 [x1,y1,x2,y2]，None=全画面）。"""
+        self._mutex.lock()
+        self._detect_region = list(region) if region else None
+        self._mutex.unlock()
+
+    def set_default_scan_region(self, region):
+        """设置本相机默认扫码区域；None 表示跟随检测区域。"""
+        self._mutex.lock()
+        self._scan_default_region = list(region) if region else None
+        self._mutex.unlock()
+
+    def set_scan_task(self, task_id: str, roi_xyxy=None, deadline=None,
+                      roi_mode: str = "dynamic"):
+        """绑定任务级扫码 ROI；None 表示使用本相机默认扫码区域。"""
+        self._mutex.lock()
+        self._scan_task_id = str(task_id) if task_id else None
+        self._scan_task_mode = roi_mode if roi_mode in ("dynamic", "default") else "dynamic"
+        self._scan_roi_px = list(roi_xyxy) if roi_xyxy else None
+        self._scan_deadline = deadline
+        self._mutex.unlock()
+
+    def clear_scan_task(self, task_id=None):
+        """任务结束后清理动态 ROI；task_id 匹配时才清理，避免串任务。"""
+        self._mutex.lock()
+        if task_id is None or self._scan_task_id == str(task_id):
+            self._scan_task_id = None
+            self._scan_task_mode = "dynamic"
+            self._scan_roi_px = None
+            self._scan_deadline = None
+        self._mutex.unlock()
+
+    def set_auto_scan_roi(self, roi_xyxy, token=None):
+        """设置 C1 检测映射生成的扫码区域，不覆盖手动默认区域。"""
+        self._mutex.lock()
+        self._auto_scan_roi_px = list(roi_xyxy) if roi_xyxy else None
+        self._auto_scan_token = token
+        self._mutex.unlock()
+
+    def clear_auto_scan_roi(self, token=None):
+        """清除自动映射 ROI；token 匹配时才清除，避免旧结果删掉新结果。"""
+        self._mutex.lock()
+        if token is None or self._auto_scan_token == token:
+            self._auto_scan_roi_px = None
+            self._auto_scan_token = None
+        self._mutex.unlock()
+
+    def frame_size(self):
+        """返回最近一帧原始图像尺寸 (width, height)，尚无帧时返回 None。"""
+        self._mutex.lock()
+        size = self._last_frame_size
+        self._mutex.unlock()
+        return size
 
     def set_qr_enabled(self, enabled: bool):
         """
@@ -182,6 +255,7 @@ class InferenceWorker(QThread):
         self._mutex.lock()
         self._qr_enabled = enabled
         self._mutex.unlock()
+        self._decode_thread.set_enabled(enabled)
 
     def set_qr_interval(self, interval: int):
         """
@@ -270,12 +344,14 @@ class InferenceWorker(QThread):
         停止线程并释放资源
 
         流程：
-            1. 设置 _running=False，通知 run() 中的循环退出
-            2. 调用 self.wait(3000) 等待线程结束，最多等 3 秒
-            3. 如果摄像头已打开，调用 camera.close() 释放硬件资源
+            1. 先停解码线程（它还持着 decoder 在烧时间片）
+            2. 设置 _running=False，通知 run() 中的循环退出
+            3. 调用 self.wait(3000) 等待线程结束，最多等 3 秒
+            4. 如果摄像头已打开，调用 camera.close() 释放硬件资源
 
         注意：wait() 是阻塞调用，会等待线程实际退出
         """
+        self._decode_thread.stop()      # 解码线程先行退出（幂等）
         self._mutex.lock()
         self._running = False           # 通知循环退出
         self._mutex.unlock()
@@ -316,9 +392,17 @@ class InferenceWorker(QThread):
             self.error_occurred.emit("检测器未加载")
             return
 
-        # 预热检测器：第一次推理会加载模型到 GPU/内存，通常较慢
-        # 提前执行可以避免第一帧推理延迟
-        self._detector.warmup()
+        # 解码独立线程先启动（不依赖检测器）——历史 bug：它排在 warmup
+        # 后面，BPU 首次推理秒级，扫码启动要等预热跑完才动
+        self._decode_thread.start()   # 解码独立线程随 worker 一起启动（重复 start 无害）
+
+        # 预热仅检测开启时做：扫码-only 会话模型预热白等；检测中途再开时
+        # 首次推理稍慢一次（模型加载进程内只发生一次，可接受）
+        self._mutex.lock()
+        inf_on = self._inference_enabled
+        self._mutex.unlock()
+        if inf_on:
+            self._detector.warmup()
         print("[InferenceWorker] 启动预览循环")
 
         # ========== 主循环 ==========
@@ -333,7 +417,14 @@ class InferenceWorker(QThread):
             one_shot = self._one_shot             # 是否单次触发
             qr_enabled = self._qr_enabled         # 是否启用二维码解码
             inf_interval = self._inference_interval  # 推理间隔
-            qr_interval = self._qr_interval        # 二维码解码间隔
+            qr_interval = self._qr_interval       # 二维码解码间隔
+            region = self._detect_region          # 检测区域（归一化或 None）
+            default_scan_region = self._scan_default_region
+            scan_task_id = self._scan_task_id
+            scan_task_mode = self._scan_task_mode
+            scan_roi_px = self._scan_roi_px
+            scan_deadline = self._scan_deadline
+            auto_scan_roi_px = self._auto_scan_roi_px
             if one_shot:
                 self._one_shot = False            # 单次触发：读取后立即复位
             self._mutex.unlock()                  # 读取完毕，解锁
@@ -352,6 +443,9 @@ class InferenceWorker(QThread):
                 continue                          # 跳过本次循环，继续下一次
 
             self._frame_count += 1                # 帧计数加 1，用于取模判断
+            self._mutex.lock()
+            self._last_frame_size = (frame.shape[1], frame.shape[0])
+            self._mutex.unlock()
 
             # --- 第四步：发射原始帧（预览用） ---
             # 发射 .copy() 是为了防止后续帧覆盖同一块内存
@@ -365,27 +459,94 @@ class InferenceWorker(QThread):
             # 例如：inference_interval=5 时，第 5、10、15... 帧才会推理
             should_infer = (inference_enabled or one_shot) and (self._frame_count % inf_interval == 0)
 
+            # 检测区域（归一化 → 像素框）：整帧推理后只保留中心点在区域内的框。
+            # 不能裁剪后推理——板上实测 BPU 模型对裁剪视图 0 输出（整帧同一目标
+            # conf 0.84 正常检出，裁剪+上采样回 640 也是 0），且 letterbox 都会
+            # 缩放到 640×640，裁剪并不省算力。
+            region_px = None
+            if region:
+                fh, fw = frame.shape[:2]
+                rx1 = max(0, min(fw - 2, int(region[0] * fw)))
+                ry1 = max(0, min(fh - 2, int(region[1] * fh)))
+                rx2 = max(rx1 + 1, min(fw, int(region[2] * fw)))
+                ry2 = max(ry1 + 1, min(fh, int(region[3] * fh)))
+                region_px = (rx1, ry1, rx2, ry2)
+
+            scan_bounds = None
+            if scan_task_id and scan_deadline and time.monotonic() >= scan_deadline:
+                self.clear_scan_task(scan_task_id)
+                self.scan_task_expired.emit(str(scan_task_id))
+                scan_task_id = None
+                scan_roi_px = None
+            if scan_task_id and scan_task_mode == "dynamic" and scan_roi_px:
+                fh, fw = frame.shape[:2]
+                sx1, sy1, sx2, sy2 = [int(v) for v in scan_roi_px]
+                sx1 = max(0, min(sx1, fw - 1))
+                sy1 = max(0, min(sy1, fh - 1))
+                sx2 = max(sx1 + 1, min(sx2, fw))
+                sy2 = max(sy1 + 1, min(sy2, fh))
+                scan_bounds = (sx1, sy1, sx2, sy2)
+            elif auto_scan_roi_px:
+                fh, fw = frame.shape[:2]
+                sx1, sy1, sx2, sy2 = [int(v) for v in auto_scan_roi_px]
+                sx1 = max(0, min(sx1, fw - 1))
+                sy1 = max(0, min(sy1, fh - 1))
+                sx2 = max(sx1 + 1, min(sx2, fw))
+                sy2 = max(sy1 + 1, min(sy2, fh))
+                scan_bounds = (sx1, sy1, sx2, sy2)
+            if scan_bounds is None and default_scan_region:
+                fh, fw = frame.shape[:2]
+                sx1 = max(0, min(fw - 2, int(default_scan_region[0] * fw)))
+                sy1 = max(0, min(fh - 2, int(default_scan_region[1] * fh)))
+                sx2 = max(sx1 + 1, min(fw, int(default_scan_region[2] * fw)))
+                sy2 = max(sy1 + 1, min(fh, int(default_scan_region[3] * fh)))
+                scan_bounds = (sx1, sy1, sx2, sy2)
+
             # --- 第六步：执行 YOLO 推理 ---
             detections = []                       # 默认空结果
             if should_infer:
                 # detector.infer() 接收原始帧和参数，返回检测结果列表
                 # 每个结果是字典，包含：bbox, confidence, class_id, class_name
                 detections = self._detector.infer(
-                    frame,                        # 原始 BGR 帧
+                    frame,                        # 整帧推理（区域只做结果过滤）
                     conf_threshold=self._conf_threshold,  # 置信度阈值
                     iou_threshold=self._iou_threshold,    # IoU 阈值
                     classes=self._classes                  # 类别过滤
                 )
+                # 区域过滤：框中心在区域内才保留（框边可越界，中心出界即丢）
+                if region_px:
+                    rx1, ry1, rx2, ry2 = region_px
+                    detections = [
+                        d for d in detections
+                        if d.get("bbox") and len(d["bbox"]) == 4
+                        and rx1 <= (d["bbox"][0] + d["bbox"][2]) / 2 <= rx2
+                        and ry1 <= (d["bbox"][1] + d["bbox"][3]) / 2 <= ry2
+                    ]
                 # 发射检测结果，GUI 收到后会在预览帧上绘制检测框
                 self._last_detections = detections  # 缓存：供 QR 结果匹配检测框用
                 self.detections_ready.emit(detections)
 
-                # --- 第七步：YOLO 触发时同时执行二维码解码 ---
-                # 有检测框时优先 ROI 裁剪放大解码，失败再整帧
-                if qr_enabled and self._frame_count % qr_interval == 0:
-                    rois = [d.get("bbox") for d in detections if d.get("bbox")]
-                    qr_results = self._qr_decoder.decode(frame, rois=rois)
-                    self.qr_results_ready.emit(qr_results)
+            # --- 第七步：二维码解码（与推理完全分开——检测关着照样解码） ---
+            # 有检测框时优先 ROI 裁剪放大解码，失败再整帧
+            # 解码在独立线程跑（DecodeThread）：预览满帧率，不再被 600ms 时间片拖累
+            if qr_enabled and self._frame_count % qr_interval == 0:
+                rois = []
+                for det in detections:
+                    bbox = det.get("bbox")
+                    if not bbox or len(bbox) != 4:
+                        continue
+                    cx = (bbox[0] + bbox[2]) / 2
+                    cy = (bbox[1] + bbox[3]) / 2
+                    if scan_bounds and not (
+                        scan_bounds[0] <= cx <= scan_bounds[2]
+                        and scan_bounds[1] <= cy <= scan_bounds[3]
+                    ):
+                        continue
+                    rois.append(list(bbox))
+                if scan_bounds and not rois:
+                    rois = [list(scan_bounds)]
+                self._decode_thread.submit(
+                    frame.copy(), rois, scan_bounds, scan_task_id)
 
             # --- 第八步：FPS 统计 ---
             # 记录当前帧的时间戳
@@ -405,4 +566,5 @@ class InferenceWorker(QThread):
                 self.fps_updated.emit(fps)        # 发射给 GUI 显示
                 self._last_fps_emit = now
 
+        self._decode_thread.stop()   # 循环自然退出时也要停解码线程（幂等）
         print("[InferenceWorker] 预览循环结束")

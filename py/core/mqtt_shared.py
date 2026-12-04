@@ -65,21 +65,56 @@ def local_ip() -> str:
 
 
 def print_broker_info():
-    """启动时打印 broker 连接信息——别人的上位机/主控照着填即可连进来。"""
+    """
+    启动时打印：公用公告（broker 地址 + 全站通用约定）+ 各站协议。
+
+    结构：先公告，后分站——新设备接入先看公告，再看自己那一站。
+    """
     ip = local_ip()
-    print("=" * 52)
-    print(" MQTT Broker 连接信息（供其他设备连接本机）")
+    print("=" * 76)
+    print(" 【公用公告】MQTT Broker（所有设备共用）")
     print(f"   本机局域网地址: {ip}:{DEFAULT_PORT}")
     print(f"   本机回环地址  : {DEFAULT_BROKER}:{DEFAULT_PORT}")
     print(f"   用户名/密码   : 无（mosquitto 允许匿名）")
-    print("   话题（方向: 数据格式）:")
-    print("     传送带 ht/cmd/1    上位机 → 传送带")
-    print("     传送带 ht/status/1 传送带 → 上位机")
-    print("     相机   ht/cmd/2    设备 → 上位机    xj1 1 1（相机1：检测开，扫码开）")
-    print("     相机   ht/status/2 上位机 → 设备")
-    print("     仓储   ht/cmd/3    上位机 → 仓储")
-    print("     仓储   ht/status/3 仓储 → 上位机    cc 码")
-    print("=" * 52)
+    print("   话题命名规则  : ht/cmd/<站号>  控制命令（进站）")
+    print("                   ht/status/<站号> 状态回报（出站）")
+    print("                   ht/avail/<设备号> 存活状态（每设备一条）")
+    print("   全站通用约定  :")
+    print("     - 命令话题不带 retain（命令是事件，发完即弃）")
+    print("     - 状态/存活话题 QoS1 + retain（变化即发，晚订阅者拿快照）")
+    print("     - 存活=遗嘱机制: 连前 will_set offline → 上线发 online →")
+    print("       异常掉线由 broker 替发 offline；订阅 ht/avail/+ 收齐全部设备")
+    print("-" * 76)
+    print(" 【站1 传送带控制板】")
+    print("   ht/cmd/1    上位机 → 板   命令行文本:")
+    print("     传送带: belt stop / belt auto（自动=传感器联动）")
+    print("     转盘:  tt fwd / tt rev / tt stop")
+    print("     速度:  speed N（N=0-100，%，只控转盘）")
+    print("   ht/status/1 板 → 上位机   状态 JSON, 变化即发:")
+    print('     {"belt":0,"tt":0,"speed":0,"sensor":0}')
+    print("     belt: 0=停止 1=自动 | tt: 0=停止 1=正转 2=反转")
+    print("     speed: 0-100% | sensor: 传送带末端检测（0=检测到 1=未检测）")
+    print("   ht/avail/1  板 → broker   存活: online / offline（遗嘱+retain）")
+    print("-" * 76)
+    print(" 【站2 产线视觉（正式 JSON 协议）】")
+    print("   ht/cmd/2    主控 → 上位机   视觉任务指令 JSON")
+    print("     启动 YOLO : {\"EN\":\"1\",\"task_id\":\"T0001\",\"camera_id\":\"c1\"}")
+    print("     启动扫码  : {\"EN\":\"1\",\"task_id\":\"T0002\",\"camera_id\":\"c2\"}")
+    print("     停止任务  : {\"EN\":\"0\",\"task_id\":\"T0001\",\"camera_id\":\"c1\"}")
+    print("     camera_id : c1/c2/c3/c4；task_id 由主控生成并全任务沿用")
+    print("     任务类型  : 固定 c1=YOLO，c2/c3/c4=扫码")
+    print("     全局单任务: YOLO/扫码不可同时执行；扫码无超时，由停止指令结束")
+    print("   ht/status/2 上位机 → 主控   任务回执/结果 JSON")
+    print("     status 仅三种: 任务执行中 / 任务完成 / 空闲")
+    print("     YOLO 完成: status/task_id/camera_id/color/size/position")
+    print("     扫码完成 : status/task_id/camera_id/codes=[码内容数组]")
+    print("     繁忙回执 : 返回当前任务的 status=任务执行中（不是纯文本）")
+    print("   ROI 约定   : MQTT 不设置 ROI；C2 ROI 由 C1 标定映射生成")
+    print("-" * 76)
+    print(" 【站3 仓储】")
+    print("   ht/cmd/3    上位机 → 仓储")
+    print("   ht/status/3 仓储 → 上位机   cc 码")
+    print("=" * 76)
 
 # 全局唯一的 MqttClient 实例（单例模式）
 # 类型注解：MqttClient 或 None，初始值为 None

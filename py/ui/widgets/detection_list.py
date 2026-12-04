@@ -2,12 +2,13 @@
 检测结果列表组件（产线控制专用）
 ===============================
 职责：以表格形式实时显示YOLO检测结果，支持以下功能：
-- RGB模式：6列显示（序号、类别、置信度、X坐标、Y坐标、二维码内容）
-- 深度模式：6列显示（序号、类别、置信度、X、Y、距离(mm)）——与RGB二选一：
-  深度相机只显示距离，RGB相机只显示二维码内容，互斥不共存
-- 每帧完全替换数据，不做历史累积
-- 最多显示10个检测结果（按置信度降序排列）
-- 二维码内容高亮显示（绿色背景）
+- RGB模式：扫码结果累积显示（序号+码内容，扫到的码保持，切槽时清空）
+- 深度模式：11列显示（序号、类别、颜色、规格、置信度、X、Y、距离(mm)、HSV、像素数、角度°）
+  ——颜色/规格=标定分类（命中显示名字，未命中"-"），恒黑字无特殊色
+  ——HSV/像素数/距离仅深度相机显示；RGB相机只显示二维码内容，互斥不共存
+- 深度检测每帧完全替换数据；扫码结果累积去重，最多10条（滚动顶最旧）
+- 二维码内容高亮显示（绿色背景）；标定选中行整行浅绿高亮（selectRow）
+- 序号 = det["seq"]（与预览框 ID、标定点选同一套 conf 排序编号）
 - 支持深度相机模式切换
 """
 from typing import List, Dict, Any
@@ -25,10 +26,12 @@ class DetectionList(QTableWidget):
     继承自QTableWidget，以表格形式显示YOLO检测结果
     """
 
-    # RGB模式列头定义
-    HEADERS_RGB = ["#", "类别", "置信度", "X", "Y", "二维码"]
-    # 深度模式列头定义（末列为距离；深度相机不显示二维码，与RGB互斥）
-    HEADERS_DEPTH = ["#", "类别", "置信度", "X", "Y", "距离(mm)"]
+    # RGB模式列头定义（扫码模式：序号 + 二维码内容，两列）
+    HEADERS_RGB = ["#", "二维码"]
+    # 深度模式列头定义（类别右加「颜色」「规格」两列=标定分类；
+    # 末四列为距离/HSV/像素数/角度；深度相机不显示二维码）
+    HEADERS_DEPTH = ["#", "类别", "颜色", "规格", "置信度", "X", "Y",
+                     "距离(mm)", "HSV", "像素数", "角度°"]
     MAX_DETS = 10  # 最多显示的检测结果数量
 
     def __init__(self, parent=None):
@@ -43,9 +46,9 @@ class DetectionList(QTableWidget):
             QTableWidget {
                 background-color: #ffffff;
                 alternate-background-color: #f8f8f8;
-                border: 1px solid #e0e0e0;
+                border: 1px solid #999999;
                 border-radius: 4px;
-                gridline-color: #e0e0e0;
+                gridline-color: #999999;
                 font-size: 10px;
             }
             QHeaderView::section {
@@ -62,6 +65,11 @@ class DetectionList(QTableWidget):
                 color: #07C160;
             }
         """)
+
+        # 标定选中行高亮：整行选中（QSS 已有浅绿底绿字 item:selected 样式）
+        self.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
 
         # 初始化为空表格
         self.setRowCount(0)
@@ -110,39 +118,52 @@ class DetectionList(QTableWidget):
         if qr_bindings is None:
             qr_bindings = {}
 
-        # 如果没有检测结果，清空表格
+        # RGB 列表只由 update_qr_results（delivered 快照）驱动——这里忽略
+        if not self._depth_mode:
+            return
+
+        # 如果没有检测结果，清空表格（含标定高亮残留）
         if not detections:
+            self.clearSelection()
             self.setRowCount(0)
             return
 
-        # 按置信度降序排序（高置信度优先显示）
-        sorted_dets = sorted(detections, key=lambda d: d.get("conf", 0), reverse=True)
-        # 限制最多显示MAX_DETS个结果
-        sorted_dets = sorted_dets[:self.MAX_DETS]
-        self.setRowCount(len(sorted_dets))  # 设置行数
+        # page 已按 conf 降序排好并写入 seq——这里不再重排，行号直接对应 seq-1
+        shown = detections[:self.MAX_DETS]
+        self.setRowCount(len(shown))  # 设置行数
 
         # 填充表格数据
-        for i, det in enumerate(sorted_dets):
+        for i, det in enumerate(shown):
             bbox = det.get("bbox", [0, 0, 0, 0])
             # 计算边界框中心点坐标
             cx = int((bbox[0] + bbox[2]) / 2)
             cy = int((bbox[1] + bbox[3]) / 2)
             conf = det.get("conf", 0)  # 置信度
             cls_name = det.get("cls_name", str(det.get("cls", 0)))  # 类别名称
-            qr_content = qr_bindings.get(i, "")  # 绑定的二维码内容
+            qr_content = qr_bindings.get(i, "")  # 绑定的二维码内容（page 已重映射键）
             depth_mm = det.get("depth_mm", -1)  # 深度值
 
             # 根据模式构建不同的列数据
             if self._depth_mode:
-                # 深度模式：6列（末列距离；不显示二维码）
+                # 深度模式：11列（颜色/规格=标定分类；末四列距离/HSV/面积/角度）
                 depth_text = f"{depth_mm}" if depth_mm > 0 else "N/A"  # 无效深度显示N/A
+                angle = det.get("angle")
+                angle_text = f"{angle:.1f}" if angle is not None else "N/A"
+                color = det.get("color") or ""
+                spec = det.get("spec") or ""
+                seq = det.get("seq", i + 1)
                 items = [
-                    QTableWidgetItem(str(i + 1)),  # 序号
-                    QTableWidgetItem(cls_name),     # 类别
-                    QTableWidgetItem(f"{conf:.3f}"), # 置信度（3位小数）
-                    QTableWidgetItem(str(cx)),      # X坐标
-                    QTableWidgetItem(str(cy)),      # Y坐标
-                    QTableWidgetItem(depth_text),   # 深度值
+                    QTableWidgetItem(str(seq)),        # 序号=seq（与框ID/点选同源）
+                    QTableWidgetItem(cls_name),        # 类别
+                    QTableWidgetItem(color or "-"),    # 颜色（命中名/未命中-，黑字）
+                    QTableWidgetItem(spec or "-"),     # 规格（自定义名/未命中-，黑字）
+                    QTableWidgetItem(f"{conf:.3f}"),   # 置信度（3位小数）
+                    QTableWidgetItem(str(cx)),         # X坐标
+                    QTableWidgetItem(str(cy)),         # Y坐标
+                    QTableWidgetItem(depth_text),      # 深度值
+                    QTableWidgetItem(str(det.get("hsv", "N/A"))),   # 框内HSV中位数
+                    QTableWidgetItem(str(det.get("px_area", ""))),  # 旋转矩形面积（贴合斜物）
+                    QTableWidgetItem(angle_text),      # 主轴角 0~90（0=正放）
                 ]
             else:
                 # RGB模式：6列
@@ -161,14 +182,36 @@ class DetectionList(QTableWidget):
                 self.setItem(i, idx, item)
 
             # 二维码内容高亮显示（绿色背景+白色文字）——仅RGB模式有二维码列
-            qr_col = 5 if not self._depth_mode else -1
-            if qr_col >= 0 and qr_content:
-                qr_item = self.item(i, qr_col)
+            if not self._depth_mode and qr_content:
+                qr_item = self.item(i, 5)
                 if qr_item:
                     # 深绿色背景（#186D3F）
                     qr_item.setBackground(QBrush(QColor(0x18, 0x6D, 0x3F)))
                     qr_item.setForeground(QBrush(QColor(255, 255, 255)))
 
+    def is_depth_mode(self) -> bool:
+        """当前列表是否深度模式（page 判断用哪个更新入口）"""
+        return self._depth_mode
+
+    def update_qr_results(self, qr_results: List[Dict[str, Any]]):
+        """扫码模式专用：显示"当前画面已扫出的码"快照（跟画面同步，画面变自动清空）。
+
+        数据源=解码线程的 delivered 快照，不是事件流（码是事件式交付，事件流刷会闪失）。
+        深度模式下忽略（深度列表由 update_detections 填充）。
+        """
+        if self._depth_mode:
+            return
+        rows = [qr for qr in qr_results if qr.get("content")][:self.MAX_DETS]
+        self.setRowCount(len(rows))
+        for i, qr in enumerate(rows):
+            idx_item = QTableWidgetItem(str(i + 1))
+            idx_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.setItem(i, 0, idx_item)
+            item = QTableWidgetItem(qr["content"])
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.setItem(i, 1, item)
+
     def clear_all(self):
-        """清空表格所有内容"""
+        """清空表格所有内容（含标定选中高亮）"""
+        self.clearSelection()
         self.setRowCount(0)

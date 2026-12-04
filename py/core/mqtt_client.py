@@ -27,6 +27,7 @@ import paho.mqtt.client as mqtt
 import json
 import threading
 import time
+from collections import deque
 
 
 class MqttClient:
@@ -66,6 +67,8 @@ class MqttClient:
         self.topic_sta = 'ht/status/1'   # 传送带状态：主控 → GUI
         self.topic_cmd2 = 'ht/cmd/2'     # 产线控制指令：主控 → GUI
         self.topic_sta2 = 'ht/status/2'  # 产线检测结果：GUI → 主控
+        self.topic_avail = 'ht/avail/+'  # 设备存活（通配符订阅；每设备一条 ht/avail/<id>）
+        self._avail_prefix = 'ht/avail/'
 
         # 缓存 主控 最后一次发送的状态（JSON 格式）
         self._last_status = None
@@ -77,6 +80,21 @@ class MqttClient:
         # 产线指令回调函数：当收到产线指令时调用
         # 回调函数签名：callback(payload_str)
         self._prod_cmd_callback = None
+
+        # 状态推送回调：主控状态一变就主动发 topic_sta，收到即回调
+        # 回调函数签名：callback(status_dict)，MQTT 网络线程中调用
+        self._status_callback = None
+
+        # 消息日志回调：每收到一条消息（任意订阅话题）就回调，供界面日志行显示
+        # 回调函数签名：callback(topic, payload_str)，MQTT 网络线程中调用
+        self._msg_log_callback = None
+        self._tx_log_callback = None
+        self._recent_tx = deque(maxlen=32)
+
+        # 设备存活状态 {设备号: "online"/"offline"}（retain + 遗嘱机制，见 _on_message）
+        self._avail = {}
+        # 存活状态回调：callback(device_id, state)，MQTT 网络线程中调用
+        self._avail_callback = None
 
         # 创建 MQTT 客户端对象
         # VERSION2 表示使用 paho-mqtt 2.x 版本的回调 API
@@ -187,10 +205,14 @@ class MqttClient:
             self._event.set()
 
             # 订阅主题：只有订阅了某个主题，才能收到该主题的消息
-            # topic_sta: 传送带状态（主控 → GUI）
+            # topic_sta: 传送带状态（主控 → GUI），QoS1 配合主控的 retain 快照
             # topic_cmd2: 产线控制指令（主控 → GUI）
-            client.subscribe(self.topic_sta)
+            # ht/avail/+: 所有设备存活状态（retain，重订阅即收到各设备当前值）
+            client.subscribe(self.topic_sta, qos=1)
             client.subscribe(self.topic_cmd2)
+            client.subscribe(self.topic_avail, qos=1)
+            client.subscribe(self.topic_cmd)
+            client.subscribe(self.topic_sta2)
 
     def _on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
         """
@@ -232,21 +254,50 @@ class MqttClient:
             所以回调中不要做耗时操作，否则会影响其他消息处理
         """
         # 根据消息主题分发处理
-        if msg.topic == self.topic_sta:
-            # 处理传送带状态消息
+        payload = msg.payload.decode(errors="replace")
+        # 通用消息日志：CMD/STATUS/存活主题全部记录；自己的发布只记发送方向。
+        if self._msg_log_callback and not self._consume_own_tx(msg.topic, payload):
             try:
+                self._msg_log_callback(msg.topic, payload)
+            except Exception as e:
+                print(f"[MQTT] 消息日志回调错误: {e}")
+
+        if msg.topic == self.topic_sta:
+            # 传送带状态：主控状态一变就主动推（push），无问自答
+            try:
+                data = json.loads(msg.payload.decode())
                 # 使用线程锁保护 _last_status 的读写
                 with self._lock:
-                    # 解析 JSON 格式的状态数据
-                    # 例如：{"state": 1, "speed": 5, "en": 1}
-                    self._last_status = json.loads(msg.payload.decode())
+                    # 缓存最后状态（供 send('status') 等待方对比用）
+                    # 例如：{"belt": 0, "tt": 1, "speed": 45, "sensor": 0}
+                    self._last_status = data
+                # 推送即回调，交给上层显示（MQTT 网络线程，勿在回调里碰 UI）
+                if self._status_callback:
+                    try:
+                        self._status_callback(data)
+                    except Exception as e:
+                        print(f"[MQTT] 状态回调错误: {e}")
             except:
                 # JSON 解析失败时静默忽略（可能收到空消息或格式错误）
                 pass
 
+        elif msg.topic.startswith(self._avail_prefix):
+            # 设备存活状态：ht/avail/<设备号> = "online"/"offline"
+            # 由设备上线时主动发（birth）、掉线时 broker 按遗嘱发（LWT），均 retain
+            device_id = msg.topic[len(self._avail_prefix):]
+            state = msg.payload.decode().strip().lower()
+            with self._lock:
+                self._avail[device_id] = state
+            if self._avail_callback:
+                try:
+                    self._avail_callback(device_id, state)
+                except Exception as e:
+                    # 回调函数执行出错，打印错误信息
+                    print(f"[MQTT] 存活回调错误: {e}")
+
         elif msg.topic == self.topic_cmd2:
             # 处理产线控制指令
-            # 指令格式示例："xj1 1 1"（槽位1 检测开 扫码开）
+            # 正式指令格式为 JSON（EN/task_id/camera_id；EN=0 停止）。
             payload = msg.payload.decode().strip()
 
             # 如果设置了回调函数，就调用它
@@ -305,15 +356,13 @@ class MqttClient:
                 - None: 发送失败（未连接或超时）
 
         支持的命令：
-            - 'status': 查询 主控 状态
-            - 'dj 0': 停止电机
-            - 'dj 1': 正转
-            - 'dj 2': 反转
-            - 'dj 3': 自动模式
-            - 'speed N': 设置速度（0-13）
-            - 'mode local/remote': 切换本地/远程控制
-            - 'en 0/1': 解锁/锁定
-            - 'hello': 测试连接
+            - 'status': 查询状态（GUI 已改 push 即显，此命令仅手动兜底）
+            - 'belt stop': 传送带停止
+            - 'belt auto': 传送带自动（传感器联动）
+            - 'tt fwd': 转盘正转
+            - 'tt rev': 转盘反转
+            - 'tt stop': 转盘停止
+            - 'speed N': 转盘速度（0-100，百分比）
 
         注意：
             - 发送前会检查连接状态，未连接则直接返回 None
@@ -326,6 +375,7 @@ class MqttClient:
         # 发布消息到传送带控制主题
         # publish() 是非阻塞的，消息会在后台发送
         self.client.publish(self.topic_cmd, cmd)
+        self._emit_tx_log(self.topic_cmd, cmd)
 
         # 如果是查询状态的命令，需要等待 主控 回复
         if cmd == 'status':
@@ -351,35 +401,6 @@ class MqttClient:
         # 或者 status 命令超时后也返回 'ok'
         return "ok"
 
-    def status(self):
-        """
-        查询 主控 当前状态（便捷方法）
-
-        参数：无
-        返回：
-            dict: 状态字典，例如 {"state": 1, "speed": 5, "en": 1}
-                  - state: 电机状态（0=停止, 1=正转, 2=反转, 3=自动）
-                  - speed: 速度值（0-13）
-                  - en: 使能状态（0=解锁, 1=锁定）
-            None: 查询失败或超时
-
-        说明：
-            这是 send('status') 的便捷封装，自动将 JSON 字符串转为字典
-        """
-        # 调用 send 方法发送 'status' 命令，等待响应
-        result = self.send('status')
-
-        if result:
-            try:
-                # 将 JSON 字符串解析为 Python 字典
-                return json.loads(result)
-            except:
-                # JSON 解析失败，返回 None
-                return None
-
-        # 发送失败或超时
-        return None
-
     def is_connected(self):
         """
         检查当前连接状态
@@ -402,14 +423,14 @@ class MqttClient:
         参数：
             callback (callable): 回调函数，签名如下：
                 def callback(payload_str: str) -> None
-                - payload_str: 主控 发来的指令字符串，如 "xj1 1 1"
+            - payload_str: 主控发来的正式 JSON 指令字符串。
 
         返回：无
 
         说明：
             当收到 主控 发来的产线控制指令时，会调用此回调函数。
-            常见指令格式："<槽位> <检测> <扫码>"
-            例如："xj1 1 1" 表示槽位1 开启检测和扫码
+        正式协议使用 JSON：EN/task_id/camera_id；EN=0 停止任务。
+        MQTT 不设置扫码 ROI，也不再支持旧文本指令。
 
         使用示例：
             def handle_cmd(payload):
@@ -419,12 +440,117 @@ class MqttClient:
         """
         self._prod_cmd_callback = callback
 
+    def set_avail_callback(self, callback):
+        """
+        设置设备存活状态回调函数
+
+        参数：
+            callback (callable): 回调函数，签名如下：
+                def callback(device_id: str, state: str) -> None
+                - device_id: 设备号（"1"=传送带板、"2"=主控...）
+                - state: "online" 或 "offline"
+
+        返回：无
+
+        说明：
+            订阅的是通配符 ht/avail/+，所有设备各用一条 ht/avail/<id> 存活话题。
+            retain + 遗嘱机制：上线发 online、掉线由 broker 替发 offline。
+            注意：此回调在 MQTT 网络线程中执行，更新界面必须经 Qt 信号转发。
+        """
+        self._avail_callback = callback
+
+    def set_status_callback(self, callback):
+        """
+        设置状态推送回调函数（主控变化即发，收到即回调）
+
+        参数：
+            callback (callable): 回调函数，签名如下：
+                def callback(data: dict) -> None
+                - data: 状态字典，如 {"belt": 0, "tt": 1, "speed": 45, "sensor": 0}
+
+        返回：无
+
+        说明：
+            每收到一条 topic_sta 状态消息就调用一次（含 retain 补发的快照）。
+            注意：此回调在 MQTT 网络线程中执行，更新界面必须经 Qt 信号转发。
+        """
+        self._status_callback = callback
+
+    def set_msg_log_callback(self, callback):
+        """
+        设置通用消息日志回调（每条收到的消息都回调一次）
+
+        参数：
+            callback (callable): 回调函数，签名如下：
+                def callback(topic: str, payload: str) -> None
+                - topic: 消息主题，如 "ht/status/1"、"ht/avail/1"
+                - payload: 消息内容（文本）
+
+        返回：无
+
+        说明：
+            ht/cmd/1、ht/status/1、ht/cmd/2、ht/status/2、ht/avail/+ 的消息
+            都会进来。注意在 MQTT 网络线程中执行。
+        """
+        self._msg_log_callback = callback
+
+    def set_tx_log_callback(self, callback):
+        """设置发送消息日志回调，用于界面显示 ht/cmd/1 和 ht/status/2。"""
+        self._tx_log_callback = callback
+
+    def _emit_tx_log(self, topic, payload):
+        with self._lock:
+            self._recent_tx.append((topic, payload, time.monotonic()))
+        if not self._tx_log_callback:
+            return
+        try:
+            self._tx_log_callback(topic, payload)
+        except Exception as exc:
+            print(f"[MQTT] 发送日志回调错误: {exc}")
+
+    def _consume_own_tx(self, topic, payload):
+        """吞掉本客户端发布消息的 Broker 回显，避免发送日志重复。"""
+        now = time.monotonic()
+        with self._lock:
+            for index, (tx_topic, tx_payload, stamp) in enumerate(self._recent_tx):
+                if tx_topic == topic and tx_payload == payload and now - stamp < 2.0:
+                    del self._recent_tx[index]
+                    return True
+        return False
+
+    def get_avail(self, device_id: str):
+        """
+        查询设备存活状态（本地缓存，来源于 retain 消息）
+
+        参数：
+            device_id (str): 设备号，如 "1"
+
+        返回：
+            str: "online" / "offline"
+            None: 从未收到过该设备的存活消息
+        """
+        with self._lock:
+            return self._avail.get(device_id)
+
+    def send_prod_status(self, status):
+        """发送产线任务 JSON 回执到 ht/status/2。"""
+        if not self.is_connected():
+            return False
+        payload = status if isinstance(status, str) else json.dumps(
+            status, ensure_ascii=False)
+        self.client.publish(
+            self.topic_sta2,
+            payload
+        )
+        self._emit_tx_log(self.topic_sta2, payload)
+        return True
+
     def send_prod_result(self, slot_id: int, detections: list):
         """
         发送产线检测结果到 主控
 
         参数：
-            slot_id (int): 槽位编号（1、2 或 3）
+            slot_id (int): 槽位编号（1、2、3 或 4）
             detections (list): 检测结果列表，格式为 [
                 {
                     "class": "类别名称",
@@ -445,156 +571,8 @@ class MqttClient:
             - ensure_ascii=False 确保中文字符正常传输
         """
         # 未连接时无法发送
-        if not self.connected:
-            return
-
-        # 构造 JSON 格式的检测结果
-        payload = json.dumps({
+        status = {
             "slot_id": slot_id,
             "detections": detections
-        }, ensure_ascii=False)
-
-        # 发布到产线检测结果主题
-        self.client.publish(self.topic_sta2, payload)
-
-    # ========== 快捷命令方法 ==========
-    # 这些方法都是对 send() 的简单封装，提供更友好的调用接口
-    # 返回值与 send() 相同：'ok' 表示成功，None 表示失败
-
-    def forward(self):
-        """
-        控制传送带正转
-
-        参数：无
-        返回：str 或 None（同 send()）
-
-        说明：
-            发送命令 'dj 1'，主控 收到后电机正转
-            正转方向：物体从上料端流向分拣端
-        """
-        return self.send('dj 1')
-
-    def reverse(self):
-        """
-        控制传送带反转
-
-        参数：无
-        返回：str 或 None（同 send()）
-
-        说明：
-            发送命令 'dj 2'，主控 收到后电机反转
-            反转方向：物体从分拣端流向上料端
-        """
-        return self.send('dj 2')
-
-    def stop(self):
-        """
-        停止传送带
-
-        参数：无
-        返回：str 或 None（同 send()）
-
-        说明：
-            发送命令 'dj 0'，主控 收到后停止电机
-        """
-        return self.send('dj 0')
-
-    def auto(self):
-        """
-        启动传送带自动模式
-
-        参数：无
-        返回：str 或 None（同 send()）
-
-        说明：
-            发送命令 'dj 3'，主控 切换到自动模式
-            自动模式下，光纤传感器检测到物体时自动停止
-        """
-        return self.send('dj 3')
-
-    def speed(self, v):
-        """
-        设置传送带速度
-
-        参数：
-            v (int/float): 目标速度值（0-13）
-                - 0: 最低速度
-                - 13: 最高速度
-                - 超出范围的值会被自动截断到 0-13
-
-        返回：str 或 None（同 send()）
-
-        说明：
-            发送命令 'speed N'，主控 收到后调整电机速度
-            速度值会被自动限制在 0-13 范围内
-        """
-        # 确保速度值在 0-13 范围内
-        # max(0, ...) 确保不小于 0
-        # min(13, ...) 确保不大于 13
-        # int(v) 转换为整数
-        return self.send(f'speed {max(0,min(13,int(v)))}')
-
-    def mode_local(self):
-        """
-        切换到本地控制模式
-
-        参数：无
-        返回：str 或 None（同 send()）
-
-        说明：
-            发送命令 'mode local'
-            本地模式下，传送带由板上按钮和电位器控制
-        """
-        return self.send('mode local')
-
-    def mode_remote(self):
-        """
-        切换到远程控制模式
-
-        参数：无
-        返回：str 或 None（同 send()）
-
-        说明：
-            发送命令 'mode remote'
-            远程模式下，传送带由 MQTT 命令控制
-        """
-        return self.send('mode remote')
-
-    def unlock(self):
-        """
-        解锁传送带（允许控制）
-
-        参数：无
-        返回：str 或 None（同 send()）
-
-        说明：
-            发送命令 'en 0'
-            解锁后才能通过命令控制传送带
-        """
-        return self.send('en 0')
-
-    def lock(self):
-        """
-        锁定传送带（禁止控制）
-
-        参数：无
-        返回：str 或 None（同 send()）
-
-        说明：
-            发送命令 'en 1'
-            锁定后所有控制命令无效
-        """
-        return self.send('en 1')
-
-    def hello(self):
-        """
-        测试连接（发送心跳包）
-
-        参数：无
-        返回：str 或 None（同 send()）
-
-        说明：
-            发送命令 'hello'，用于测试 主控 是否正常响应
-            如果返回 'ok'，说明通信正常
-        """
-        return self.send('hello')
+        }
+        self.send_prod_status(status)
