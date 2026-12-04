@@ -3,7 +3,8 @@
 ===============================
 职责：以表格形式实时显示YOLO检测结果，支持以下功能：
 - RGB模式：6列显示（序号、类别、置信度、X坐标、Y坐标、二维码内容）
-- 深度模式：7列显示（增加距离(mm)列）
+- 深度模式：6列显示（序号、类别、置信度、X、Y、距离(mm)）——与RGB二选一：
+  深度相机只显示距离，RGB相机只显示二维码内容，互斥不共存
 - 每帧完全替换数据，不做历史累积
 - 最多显示10个检测结果（按置信度降序排列）
 - 二维码内容高亮显示（绿色背景）
@@ -26,8 +27,8 @@ class DetectionList(QTableWidget):
 
     # RGB模式列头定义
     HEADERS_RGB = ["#", "类别", "置信度", "X", "Y", "二维码"]
-    # 深度模式列头定义（增加距离列）
-    HEADERS_DEPTH = ["#", "类别", "置信度", "X", "Y", "距离(mm)", "二维码"]
+    # 深度模式列头定义（末列为距离；深度相机不显示二维码，与RGB互斥）
+    HEADERS_DEPTH = ["#", "类别", "置信度", "X", "Y", "距离(mm)"]
     MAX_DETS = 10  # 最多显示的检测结果数量
 
     def __init__(self, parent=None):
@@ -133,7 +134,7 @@ class DetectionList(QTableWidget):
 
             # 根据模式构建不同的列数据
             if self._depth_mode:
-                # 深度模式：7列（增加距离列）
+                # 深度模式：6列（末列距离；不显示二维码）
                 depth_text = f"{depth_mm}" if depth_mm > 0 else "N/A"  # 无效深度显示N/A
                 items = [
                     QTableWidgetItem(str(i + 1)),  # 序号
@@ -142,7 +143,6 @@ class DetectionList(QTableWidget):
                     QTableWidgetItem(str(cx)),      # X坐标
                     QTableWidgetItem(str(cy)),      # Y坐标
                     QTableWidgetItem(depth_text),   # 深度值
-                    QTableWidgetItem(qr_content),   # 二维码内容
                 ]
             else:
                 # RGB模式：6列
@@ -160,9 +160,9 @@ class DetectionList(QTableWidget):
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.setItem(i, idx, item)
 
-            # 二维码内容高亮显示（绿色背景+白色文字）
-            qr_col = 6 if self._depth_mode else 5  # 二维码列索引
-            if qr_content:
+            # 二维码内容高亮显示（绿色背景+白色文字）——仅RGB模式有二维码列
+            qr_col = 5 if not self._depth_mode else -1
+            if qr_col >= 0 and qr_content:
                 qr_item = self.item(i, qr_col)
                 if qr_item:
                     # 深绿色背景（#186D3F）

@@ -7,6 +7,9 @@ import sys
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtGui import QColor, QPalette
 
+from core.stderr_filter import install_stderr_filter
+install_stderr_filter()  # 最早安装：吞 libjpeg 坏帧刷屏，保留关键 stderr（须在起相机子进程之前）
+
 from ui.app_shell import AppShell
 from core.mqtt_shared import print_broker_info
 from core.ros_camera import start_ros_camera, stop_ros_camera
