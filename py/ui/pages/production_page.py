@@ -1569,6 +1569,9 @@ class ProductionPage(BasePage):
         self._slot_list_stack.setCurrentIndex(slot_id - 1)
         # 预览下拉对齐到该槽位绑定的相机名
         self._refresh_preview_combo()
+        # 程序化切槽（尤其 MQTT 后台任务）也必须切换检测/扫码功能按钮，
+        # 否则画面已到 C2，工具栏仍保留 C1 的 YOLO 按钮。
+        self._refresh_func_button()
         self._refresh_calib_button()
         self._refresh_binary_calib_button()
         self._refresh_mapped_scan_roi_overlay()
