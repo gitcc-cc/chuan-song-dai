@@ -64,21 +64,40 @@ def local_ip() -> str:
     return "127.0.0.1"
 
 
+def local_ipv4s() -> list:
+    """返回当前设备的非回环 IPv4 列表，用于多网卡提示。"""
+    addresses = []
+    try:
+        import subprocess
+        out = subprocess.run(
+            ["hostname", "-I"], capture_output=True, text=True, timeout=1
+        ).stdout.split()
+        for value in out:
+            if ":" not in value and not value.startswith("127."):
+                addresses.append(value)
+    except Exception:
+        pass
+    route_ip = local_ip()
+    if route_ip and not route_ip.startswith("127.") and route_ip not in addresses:
+        addresses.append(route_ip)
+    return addresses or ["127.0.0.1"]
+
+
 def print_broker_info():
     """
     启动时打印：公用公告（broker 地址 + 全站通用约定）+ 各站协议。
 
     结构：先公告，后分站——新设备接入先看公告，再看自己那一站。
     """
-    ip = local_ip()
+    ips = local_ipv4s()
     print("=" * 76)
     print(" 【公用公告】MQTT Broker（所有设备共用）")
-    print(f"   本机局域网地址: {ip}:{DEFAULT_PORT}")
-    print(f"   本机回环地址  : {DEFAULT_BROKER}:{DEFAULT_PORT}")
+    print(f"   当前设备 IPv4  : {', '.join(f'{ip}:{DEFAULT_PORT}' for ip in ips)}")
+    print(f"   默认连接地址   : {DEFAULT_BROKER}:{DEFAULT_PORT}")
     print(f"   用户名/密码   : 无（mosquitto 允许匿名）")
     print("   话题命名规则  : ht/cmd/<站号>  控制命令（进站）")
     print("                   ht/status/<站号> 状态回报（出站）")
-    print("                   ht/avail/<设备号> 存活状态（每设备一条）")
+    print("                   ht/avail/<设备号> 存活状态")
     print("   全站通用约定  :")
     print("     - 命令话题不带 retain（命令是事件，发完即弃）")
     print("     - 状态/存活话题 QoS1 + retain（变化即发，晚订阅者拿快照）")
@@ -108,7 +127,7 @@ def print_broker_info():
     print("     status 仅三种: 任务执行中 / 任务完成 / 空闲")
     print("     YOLO 完成: status/task_id/camera_id/color/size/position")
     print("     扫码完成 : status/task_id/camera_id/codes=[码内容数组]")
-    print("     繁忙回执 : 返回当前任务的 status=任务执行中（不是纯文本）")
+    print("     繁忙回执 : 返回当前任务的 status=任务执行中")
     print("   ROI 约定   : MQTT 不设置 ROI；C2 ROI 由 C1 标定映射生成")
     print("-" * 76)
     print(" 【站3 仓储】")

@@ -858,7 +858,7 @@ class ProductionPage(BasePage):
     def _on_import_config_bundle(self):
         """导入完整配置包；校验成功后替换配置目录并提示重启。"""
         path, _ = QFileDialog.getOpenFileName(
-            self, "导入配置包", "", "配置包 (*.zip)"
+            self, "导入配置包", "", "配置包 (*.zip);;所有文件 (*)"
         )
         if not path:
             return
@@ -2947,6 +2947,9 @@ class ProductionPage(BasePage):
 
         这是最后的清理步骤，确保没有残留的线程或连接。
         """
+        for view in self._slot_views:
+            if hasattr(view, "stop_binary_preview"):
+                view.stop_binary_preview()
         if self._manager:
             self._manager.cleanup()  # 停止所有 Worker、释放模型
         self.disconnect_mqtt()       # 断开 MQTT 连接

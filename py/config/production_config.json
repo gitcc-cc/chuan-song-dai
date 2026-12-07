@@ -1,13 +1,13 @@
 {
   "model_path": "/home/chow/桌面/9_15ubuntu/models/yolo11n_fang_rdk_x5_20261203/best.pt",
-  "bpu_names": [
-    "方"
-  ],
   "camera_index": 0,
   "conf_threshold": 0.5,
   "iou_threshold": 0.45,
   "window_geometry": null,
   "sidebar_expanded": true,
+  "bpu_names": [
+    "f"
+  ],
   "active_slot": 1,
   "slot_1": {
     "camera_index": -2,

@@ -143,6 +143,7 @@ class CalibPanel(QFrame):
         self.combo_color.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.combo_color.setMinimumWidth(90)
         self.combo_color.setToolTip("选择或输入新颜色类别（回车确认）")
+        self._enable_input_method(self.combo_color)
         # 切颜色 → 下方列表立刻跟着显示该颜色的样本
         self.combo_color.currentTextChanged.connect(self._on_color_selected)
         row_c.addWidget(self.combo_color, 1)
@@ -165,6 +166,7 @@ class CalibPanel(QFrame):
         self.combo_spec.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.combo_spec.setMinimumWidth(90)
         self.combo_spec.setToolTip("选择或输入规格名（如 大/小），回车确认")
+        self._enable_input_method(self.combo_spec)
         # 切规格 → 区间回显跟着换到该 颜色+规格 绑定的值
         self.combo_spec.currentTextChanged.connect(self._on_spec_selected)
         row_s.addWidget(self.combo_spec, 1)
@@ -314,6 +316,17 @@ class CalibPanel(QFrame):
 
     def current_color(self) -> str:
         return self.combo_color.currentText().strip()
+
+    @staticmethod
+    def _enable_input_method(combo: QComboBox) -> None:
+        """确保可编辑下拉框的内部编辑器可以接收 Linux 输入法事件。"""
+        combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        combo.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
+        editor = combo.lineEdit()
+        if editor is not None:
+            editor.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            editor.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
+            editor.setInputMethodHints(Qt.InputMethodHint.ImhNone)
 
     def _on_color_selected(self, _text: str):
         """颜色下拉切换 → 列表只显示该颜色的样本，区间回显该颜色的绑定。"""

@@ -18,6 +18,7 @@ from PyQt6.QtCore import Qt, QRectF, QPointF, pyqtSignal
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QFont, QBrush, QPolygonF
 
 from vision.qr_decoder import match_qr_to_detections
+from vision.binary_preview_thread import BinaryPreviewThread
 
 
 class CameraView(QLabel):
@@ -67,6 +68,8 @@ class CameraView(QLabel):
             "depth": None,
         }
         self._binary_preview_store = None
+        self._binary_preview_thread = None
+        self._binary_preview_generation = 0
         self._sample_rect_mode = False
         self._sample_rect_marker = None
         self._sample_rect_drag_start = QPointF(0.0, 0.0)
@@ -191,30 +194,42 @@ class CameraView(QLabel):
         self.update()
 
     def set_binary_calibration_preview(self, store, enabled: bool):
+        self._binary_preview_generation += 1
         self._binary_preview_store = store if enabled else None
+        if enabled:
+            if self._binary_preview_thread is None:
+                self._binary_preview_thread = BinaryPreviewThread(parent=self)
+                self._binary_preview_thread.preview_ready.connect(
+                    self._on_binary_preview_ready)
+                self._binary_preview_thread.start()
+            self._binary_preview_thread.set_enabled(True)
+        elif self._binary_preview_thread is not None:
+            self._binary_preview_thread.set_enabled(False)
+            self._binary_preview_thread.clear_pending()
         frame = self._source_frames.get("yolo")
         if frame is not None:
             self._refresh_calibration_preview(frame)
 
     def _refresh_calibration_preview(self, frame: np.ndarray):
-        if self._binary_preview_store is None:
+        if self._binary_preview_store is None or self._binary_preview_thread is None:
             return
-        import cv2
+        self._binary_preview_thread.submit(
+            frame, self._binary_preview_store, self._binary_preview_generation)
 
-        mask, _source = self._binary_preview_store.build_mask(frame)
-        if mask is None:
+    def _on_binary_preview_ready(self, binary, highlight, generation: int):
+        if generation != self._binary_preview_generation \
+                or self._binary_preview_store is None:
             return
-        binary = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
-        highlight = frame.copy()
-        selected = mask > 0
-        overlay = np.full_like(frame, (120, 230, 255))
-        highlight[selected] = (
-            frame[selected].astype(np.float32) * 0.55
-            + overlay[selected].astype(np.float32) * 0.45
-        ).astype(np.uint8)
         self._source_frames["calibration_binary"] = binary
         self._source_frames["highlight"] = highlight
         self._refresh_display_frame()
+
+    def stop_binary_preview(self):
+        if self._binary_preview_thread is not None:
+            self._binary_preview_thread.stop()
+            self._binary_preview_thread = None
+        self._binary_preview_store = None
+        self._binary_preview_generation += 1
 
     def set_sample_rect_mode(self, enabled: bool):
         self._sample_rect_mode = bool(enabled)

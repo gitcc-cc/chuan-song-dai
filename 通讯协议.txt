@@ -11,6 +11,9 @@ MQTT 通信协议
 | `ht/avail/1` | 产线控制板 → Broker | 文本 | ESP32 与 Broker 的在线状态 |
 | `ht/cmd/2` | 主控 → 上位机 | JSON | 启动或停止视觉任务 |
 | `ht/status/2` | 上位机 → 主控 | JSON | 视觉任务状态和检测/扫码结果 |
+| `ht/cmd/0` | 上位机 → 主控 |启动停止信号
+| `ht/status/0` | 主控→ 上位机 |正在执行什么动作，消息提交，分检结果
+| `ht/avail/0` | 主控→ Broker |  在线状态 |
 
 说明：
 - `ht/cmd/*` 是控制命令，不使用 retain。
@@ -140,7 +143,7 @@ offline
 
 6. 扫码完成
 
-`codes` 是字符串数组，不是纯文本：
+`codes` 是字符串数组：
 
 ```json
 {

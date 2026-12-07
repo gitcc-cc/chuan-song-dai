@@ -182,12 +182,44 @@
             68,
             209
           ]
+        },
+        {
+          "id": "range_8e87396a24",
+          "sample_image": "binary_samples/imgs/range_8e87396a24.png",
+          "h": [
+            26,
+            141
+          ],
+          "s": [
+            3,
+            160
+          ],
+          "v": [
+            53,
+            202
+          ]
+        },
+        {
+          "id": "range_ceefe4bfbc",
+          "sample_image": "binary_samples/imgs/range_ceefe4bfbc.png",
+          "h": [
+            116,
+            84
+          ],
+          "s": [
+            24,
+            164
+          ],
+          "v": [
+            46,
+            67
+          ]
         }
       ]
     }
   },
   "settings": {
     "fallback_otsu": true,
-    "connect_gap_px": 0
+    "connect_gap_px": 4
   }
 }
