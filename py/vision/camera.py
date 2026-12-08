@@ -229,8 +229,7 @@ class BaseCamera(ABC):
         # 方案 1：读取 /sys/class/video4linux（最可靠，不受设备占用影响）
         # /sys/class/video4linux 是 Linux 内核提供的设备信息接口
         # 每个摄像头对应一个 video0、video1... 目录，其中的 name 文件包含设备名
-        sys_devices = []
-        seen_sys_names = set()  # 用于去重（每个物理摄像头可能有多个 video 节点）
+        sys_devices_by_path = {}
         
         # glob 用于文件路径模式匹配，/sys/class/video4linux/video*/name 会匹配所有摄像头设备名文件
         for name_path in sorted(glob_mod.glob("/sys/class/video4linux/video*/name")):
@@ -248,30 +247,61 @@ class BaseCamera(ABC):
                 # 提取索引号（从 "video0" 提取 0）
                 idx = int(dev_id.replace("video", ""))
                 
-                # 同名设备只保留第一个（避免重复）
-                # 一个物理摄像头可能有 video0（视频流）和 video1（元数据）两个节点
-                if dev_name in seen_sys_names:
-                    continue
-                seen_sys_names.add(dev_name)
-                
                 # 检查设备节点是否存在（/dev/video0）
                 devnode = f"/dev/{dev_id}"
                 if not os.path.exists(devnode):
                     continue
-                    
-                sys_devices.append({"name": dev_name, "index": idx})
+
+                # UVC 相机通常在同一物理设备下暴露两个节点：
+                # index=0 是视频流，index=1 是元数据。只保留视频流节点。
+                try:
+                    node_index = int(open(os.path.join(dev_dir, "index")).read().strip())
+                except (OSError, ValueError):
+                    node_index = 0
+                if node_index != 0:
+                    continue
+
+                # 同名相机不能按名称去重。按 USB/PCI 物理设备路径分组，
+                # 同一物理设备存在多个候选时保留 video 编号最小的节点。
+                device_link = os.path.join(dev_dir, "device")
+                physical_path = (
+                    os.path.realpath(device_link)
+                    if os.path.exists(device_link)
+                    else f"node:{idx}"
+                )
+                candidate = {
+                    "name": dev_name,
+                    "index": idx,
+                    "dev_id": dev_id,
+                }
+                old = sys_devices_by_path.get(physical_path)
+                if old is None or idx < old["index"]:
+                    sys_devices_by_path[physical_path] = candidate
             except (ValueError, OSError):
                 pass  # 忽略解析错误
+
+        sys_devices = sorted(
+            sys_devices_by_path.values(), key=lambda item: item["index"])
                 
         # 如果通过 /sys 方式找到了摄像头，直接返回
         if sys_devices:
+            name_counts = {}
+            for device in sys_devices:
+                name_counts[device["name"]] = name_counts.get(device["name"], 0) + 1
+            name_seen = {}
+            for device in sys_devices:
+                if name_counts[device["name"]] > 1:
+                    name_seen[device["name"]] = name_seen.get(device["name"], 0) + 1
+                    device["name"] = (
+                        f"{device['name']} #{name_seen[device['name']]}"
+                        f" ({device['dev_id']})"
+                    )
             print(f"[BaseCamera] /sys 检测到 {len(sys_devices)} 个摄像头: {[(d['name'], d['index']) for d in sys_devices]}")
             return sys_devices
 
         # 方案 2：使用 v4l2-ctl 命令行工具（需要安装 v4l2-utils 包）
         # v4l2-ctl 是 Linux 下 Video4Linux2 的控制工具，可以列出所有视频设备
         v4l2_devices = []
-        seen_names = set()  # 用于去重
         try:
             # 执行 v4l2-ctl --list-devices 命令
             # 输出格式示例：
@@ -284,7 +314,8 @@ class BaseCamera(ABC):
             )
             output = result.stdout.strip()
             if output:
-                current_name = ""  # 当前设备名称
+                current_name = ""  # 当前物理设备名称（v4l2 标题含唯一 USB 路径）
+                seen_groups = set()
                 # 逐行解析输出
                 for line in output.split("\n"):
                     line = line.strip()
@@ -306,10 +337,12 @@ class BaseCamera(ABC):
                         try:
                             # 提取索引号（从 "/dev/video0" 提取 0）
                             idx = int(dev_path.replace("/dev/video", ""))
-                            # 同名设备去重
-                            if current_name in seen_names:
+                            # 每个物理设备组只取第一个 video 节点。
+                            # 不按显示名称去重，否则三个同型号相机会合并。
+                            group_id = current_name or f"camera:{idx}"
+                            if group_id in seen_groups:
                                 continue
-                            seen_names.add(current_name)
+                            seen_groups.add(group_id)
                             v4l2_devices.append({
                                 "name": current_name or f"Camera {idx}",
                                 "index": idx

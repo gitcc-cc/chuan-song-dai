@@ -67,6 +67,8 @@ class MqttClient:
         self.topic_sta = 'ht/status/1'   # 传送带状态：主控 → GUI
         self.topic_cmd2 = 'ht/cmd/2'     # 产线控制指令：主控 → GUI
         self.topic_sta2 = 'ht/status/2'  # 产线检测结果：GUI → 主控
+        self.topic_main_cmd = 'ht/cmd/0'      # 上位机 → 独立主控程序
+        self.topic_main_status = 'ht/status/0'  # 独立主控 → 上位机订单状态
         self.topic_avail = 'ht/avail/+'  # 设备存活（通配符订阅；每设备一条 ht/avail/<id>）
         self._avail_prefix = 'ht/avail/'
 
@@ -80,6 +82,7 @@ class MqttClient:
         # 产线指令回调函数：当收到产线指令时调用
         # 回调函数签名：callback(payload_str)
         self._prod_cmd_callback = None
+        self._main_status_callback = None
 
         # 状态推送回调：主控状态一变就主动发 topic_sta，收到即回调
         # 回调函数签名：callback(status_dict)，MQTT 网络线程中调用
@@ -212,7 +215,8 @@ class MqttClient:
             client.subscribe(self.topic_cmd2)
             client.subscribe(self.topic_avail, qos=1)
             client.subscribe(self.topic_cmd)
-            client.subscribe(self.topic_sta2)
+            client.subscribe(self.topic_sta2, qos=1)
+            client.subscribe(self.topic_main_status, qos=1)
 
     def _on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
         """
@@ -307,6 +311,18 @@ class MqttClient:
                 except Exception as e:
                     # 回调函数执行出错，打印错误信息
                     print(f"[MQTT] 产线指令处理错误: {e}")
+
+        elif msg.topic == self.topic_main_status:
+            payload = msg.payload.decode(errors="replace").strip()
+            try:
+                data = json.loads(payload)
+            except (TypeError, ValueError):
+                data = {"status": payload}
+            if self._main_status_callback:
+                try:
+                    self._main_status_callback(data)
+                except Exception as e:
+                    print(f"[MQTT] 主控状态回调错误: {e}")
 
     def disconnect(self):
         """
@@ -476,6 +492,10 @@ class MqttClient:
         """
         self._status_callback = callback
 
+    def set_main_status_callback(self, callback):
+        """设置站0主控状态回调，供订单信息页更新任务进度。"""
+        self._main_status_callback = callback
+
     def set_msg_log_callback(self, callback):
         """
         设置通用消息日志回调（每条收到的消息都回调一次）
@@ -533,16 +553,35 @@ class MqttClient:
             return self._avail.get(device_id)
 
     def send_prod_status(self, status):
-        """发送产线任务 JSON 回执到 ht/status/2。"""
+        """发送产线任务 JSON 回执到 ht/status/2，使用 QoS1 + retain。"""
         if not self.is_connected():
             return False
         payload = status if isinstance(status, str) else json.dumps(
             status, ensure_ascii=False)
         self.client.publish(
             self.topic_sta2,
-            payload
+            payload,
+            qos=1,
+            retain=True,
         )
         self._emit_tx_log(self.topic_sta2, payload)
+        return True
+
+    def send_main_command(self, command: str, speed: int = None):
+        """发送站0主控启动/停止命令；启动时附带 GUI 当前速度。"""
+        if not self.is_connected():
+            return False
+        text = str(command or "").strip().lower()
+        if text not in ("run", "stop"):
+            return False
+        payload = f"run {int(speed)}" if text == "run" and speed is not None else text
+        self.client.publish(
+            self.topic_main_cmd,
+            payload,
+            qos=1,
+            retain=False,
+        )
+        self._emit_tx_log(self.topic_main_cmd, payload)
         return True
 
     def send_prod_result(self, slot_id: int, detections: list):

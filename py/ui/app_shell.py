@@ -42,6 +42,7 @@ from ui.sidebar import Sidebar
 from ui.pages.conveyor_page import ConveyorPage
 
 from ui.pages.production_page import ProductionPage
+from ui.pages.order_page import OrderPage
 from core.config import get_config
 from core.config import get_production_config
 from core.mqtt_shared import get_shared_mqtt
@@ -184,6 +185,10 @@ class AppShell(QMainWindow):
         production = ProductionPage()
         # 注册页面：ID="production"，图标使用 FontAwesome 图标名（非图片文件）
         self._add_page("production", production, "相机界面", "fa5s.industry")
+
+        # ---- 订单信息页 ----
+        orders = OrderPage()
+        self._add_page("orders", orders, "订单信息", "fa5s.clipboard-list")
 
         # 设置默认显示第一个页面（传送带控制）
         # setCurrentIndex(0) 显示索引为0的第一个页面

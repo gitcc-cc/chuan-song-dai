@@ -1325,6 +1325,11 @@ class ProductionManager(QObject):
         size = store.classify_spec(
             color, area=area, depth_mm=best.get("depth_mm"))
         bbox = best["bbox"]
+        angle = best.get("angle")
+        try:
+            angle = round(float(angle), 2) if angle is not None else 0.0
+        except (TypeError, ValueError):
+            angle = 0.0
         result = {
             "color": color,
             "size": size,
@@ -1333,6 +1338,7 @@ class ProductionManager(QObject):
                 "x": int((bbox[0] + bbox[2]) / 2),
                 "y": int((bbox[1] + bbox[3]) / 2),
             },
+            "angle": angle,
         }
         self._finish_task(task, result)
 

@@ -5,6 +5,7 @@
 - 产品功能和版本说明：`版本迭代说明.md`
 - 传送带与视觉检测实现细节：`传送带与视觉检测技术文档.md`
 - MQTT 协议和终端调试命令：`通讯协议.txt`
+- 主控、相机和机器人总流程：`总体流程说明.txt`
 - 当前代码主目录：`py/`
 - ESP32-S3 参考固件：`11/`
 - RDK X5 模型归档：`models/`
@@ -20,6 +21,7 @@ py/                         Python PyQt6 上位机
   ui/                       主窗口、页面和控件
   vision/                   相机、Worker、YOLO、扫码、标定、模型
   config/                   JSON 配置和样本图片
+  main_controller.py        独立 MQTT 主控状态机
   models/ 不在 py 下        根目录 models/ 保存模型转换包
 通讯协议.txt                 MQTT 协议手稿
 版本迭代说明.md               产品说明
@@ -109,7 +111,7 @@ HP60C 驱动需要单独编译到 ROS2 工作区。
 
 ### 3.3 页面和应用架构
 
-当前只有两个主页面：
+当前有三个主页面：
 
 1. **产线控制中心**：`py/ui/pages/conveyor_page.py`
    - MQTT 连接入口。
@@ -121,8 +123,14 @@ HP60C 驱动需要单独编译到 ROS2 工作区。
    - 模型、槽位参数、检测区域。
    - 颜色标定、二值化标定、双相机标定。
    - 配置包导入/导出。
+3. **订单信息**：`py/ui/pages/order_page.py`
+   - 显示 `ht/status/0` 的订单状态流水。
+   - 保存颜色、规格、码值、库位和统计。
 
 `py/ui/pages/camera_page.py` 已删除，不要重新引入旧的单摄页面。
+
+独立主控程序是 `py/main_controller.py`，桌面快捷方式通过
+`py/run_main_controller.sh` 在终端启动。它编排传送带、C1、C2、机器人和订单号。
 
 ### 3.4 核心模块
 
@@ -130,6 +138,7 @@ HP60C 驱动需要单独编译到 ROS2 工作区。
 - `py/core/mqtt_client.py`：paho-mqtt 网络线程、消息分发、任务结果发布。
 - `py/core/config.py`：JSON 配置单例。
 - `py/core/config_bundle.py`：配置 ZIP 导出、校验、原子导入。
+- `py/main_controller.py`：站0 独立主控状态机和订单号持久化。
 - `py/vision/production_manager.py`：模型、相机槽位、Worker、任务状态和 MQTT 任务调度。
 - `py/vision/worker.py`：普通 RGB 相机读帧、YOLO、扫码。
 - `py/vision/depth_worker.py`：HP60C ROS2 RGB/深度、深度值、HSV、二值化精测。
@@ -151,6 +160,12 @@ HP60C 驱动需要单独编译到 ROS2 工作区。
 | `ht/avail/1` | 控制板 → Broker | `online/offline` |
 | `ht/cmd/2` | 主控 → 上位机 | 视觉任务 JSON |
 | `ht/status/2` | 上位机 → 主控 | 视觉回执、检测和扫码结果 |
+| `ht/cmd/0` | 上位机 → 独立主控 | `run <速度>` / `stop` |
+| `ht/status/0` | 独立主控 → 上位机 | 订单过程、检测整合、入库结果 |
+| `ht/avail/0` | 独立主控 → Broker | `online/offline` |
+| `ht/cmd/3` | 独立主控 → 机器人 | `go g1...g10` / `stop` |
+| `ht/status/3` | 机器人 → 独立主控 | `done` |
+| `ht/avail/3` | 机器人 → Broker | `online/offline` |
 
 ### 4.2 连接行为
 
@@ -269,6 +284,8 @@ ROS2 RGB + depth
 - `py/config/color_samples.json`：颜色、样本、HSV、规格。
 - `py/config/binary_calibration.json`：二值化范围。
 - `py/config/dual_camera_calibration.json`：双相机规格和矩阵。
+- `py/config/main_controller_state.json`：主控订单号。
+- `py/config/order_history.json`：订单状态流水。
 - 样本图片分别位于 `color_samples/imgs/` 和 `binary_samples/imgs/`。
 
 ### 10.2 配置包
@@ -315,6 +332,8 @@ ROS2 RGB + depth
 7. 手动 ROI 与映射 ROI 互不覆盖。
 8. MQTT 启动、停止、忙碌和完成回执。
 9. 配置包导出、导入和模型路径清理。
+10. 主控启动/停止、传感器停带、C1/C2 超时和四面扫码。
+11. A0/A1/B0/B1/g10 入库映射、订单号递增和订单状态流水。
 
 ## 13. 跨设备部署
 

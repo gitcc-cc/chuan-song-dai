@@ -489,13 +489,14 @@ class ConveyorPage(BasePage):
         return group
 
     def _create_status_panel(self):
-        """创建传送带与相机两张状态卡片。"""
+        """创建传送带、主控与相机三张状态卡片。"""
         container = QWidget()
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
+        layout.setSpacing(0)
 
         self.status_labels = {}
+        self.main_status_labels = {}
         self.camera_status_labels = {}
         self.log_views = {}
 
@@ -513,6 +514,15 @@ class ConveyorPage(BasePage):
         self._add_log_box(conveyor_layout, "指令", "ht/cmd/1")
         self._add_log_box(conveyor_layout, "状态", "ht/status/1")
         layout.addWidget(conveyor_card)
+
+        main_card = self._create_status_card("主控", "#07C160")
+        main_layout = main_card.layout()
+        self._add_status_row(
+            main_layout, self.main_status_labels,
+            "连接状态", "断开", theme.RED, "#fff", 0)
+        self._add_log_box(main_layout, "指令", "ht/cmd/0")
+        self._add_log_box(main_layout, "状态", "ht/status/0")
+        layout.addWidget(main_card)
 
         camera_card = self._create_status_card("相机", theme.AMBER)
         camera_layout = camera_card.layout()
@@ -543,11 +553,11 @@ class ConveyorPage(BasePage):
         card = QFrame()
         card.setStyleSheet(
             f"QFrame{{background:{theme.CARD}; border:1px solid {theme.LINE};"
-            f" border-radius:10px;}}"
+            f" border-radius:8px;}}"
         )
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(7)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
         title_label = QLabel(title)
         title_label.setStyleSheet(
             f"color:{theme.TXT}; font-size:17px; font-weight:bold;"
@@ -644,13 +654,13 @@ class ConveyorPage(BasePage):
         widget = QWidget()
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(0)
 
         # ---- 传送带控制：停止 / 自动 ----
-        belt_group = QGroupBox("传送带控制")
-        belt_group.setStyleSheet(self._group_style("#576B95"))  # 蓝色分区条
-        belt_row = QHBoxLayout(belt_group)
-        belt_row.setContentsMargins(10, 8, 10, 10)
+        belt_group = self._create_status_card("传送带控制", "#576B95")
+        belt_group.setMinimumHeight(126)
+        belt_row = QHBoxLayout()
+        belt_row.setContentsMargins(0, 2, 0, 0)
         belt_row.setSpacing(10)
 
         # (文字, 背景色, 文字色, 悬停色, MQTT命令)
@@ -667,14 +677,14 @@ class ConveyorPage(BasePage):
             btn.clicked.connect(lambda checked, c=cmd: self._send_command(c))
             belt_row.addWidget(btn, stretch=1)  # 两钮等分整行
 
-        layout.addWidget(belt_group, stretch=0)
+        belt_group.layout().addLayout(belt_row)
+        layout.addWidget(belt_group, stretch=1)
 
         # ---- 转盘控制：正转/反转/停止 + 速度行 ----
-        tt_group = QGroupBox("转盘控制")
-        tt_group.setStyleSheet(self._group_style(theme.AMBER))  # 琥珀分区条
-        tt_layout = QVBoxLayout(tt_group)
-        tt_layout.setContentsMargins(10, 8, 10, 10)
-        tt_layout.setSpacing(12)
+        tt_group = self._create_status_card("转盘控制", theme.AMBER)
+        tt_group.setMinimumHeight(232)
+        tt_layout = tt_group.layout()
+        tt_layout.setSpacing(10)
 
         # 按钮行：三钮等分
         btn_row = QHBoxLayout()
@@ -749,8 +759,54 @@ class ConveyorPage(BasePage):
         slider_layout.addWidget(pct_label)
 
         tt_layout.addLayout(slider_layout)
-        layout.addWidget(tt_group, stretch=3)  # stretch=3 占据大部分空间
-        return widget
+        layout.addWidget(tt_group, stretch=3)  # 转盘卡片占据控制区主要高度
+
+        # ---- 独立主控程序：只快速发送 run/stop 消息 ----
+        main_group = self._create_status_card("主控", "#07C160")
+        main_group.setMinimumHeight(108)
+        main_layout = main_group.layout()
+        main_layout.setSpacing(8)
+
+        button_row = QHBoxLayout()
+        button_row.setSpacing(10)
+        self.btn_main_start = QPushButton("启动")
+        self.btn_main_start.setStyleSheet(self._big_btn("#07C160", "#fff", "#059c4d"))
+        self.btn_main_start.setMinimumHeight(68)
+        self.btn_main_start.clicked.connect(self._on_main_start)
+        button_row.addWidget(self.btn_main_start, stretch=1)
+
+        self.btn_main_stop = QPushButton("停止")
+        self.btn_main_stop.setStyleSheet(self._big_btn(theme.RED, "#fff", theme.RED_D))
+        self.btn_main_stop.setMinimumHeight(68)
+        self.btn_main_stop.clicked.connect(self._on_main_stop)
+        button_row.addWidget(self.btn_main_stop, stretch=1)
+        main_layout.addLayout(button_row)
+
+        layout.addWidget(main_group, stretch=1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setWidget(widget)
+        return scroll
+
+    def _on_main_start(self):
+        """向独立主控发送启动和 GUI 当前速度，不直接控制设备。"""
+        if not self.client.is_connected():
+            self.signals.log_message.emit("主控启动失败：MQTT 未连接")
+            return
+        speed = int(self.speed_slider.value())
+        if self.client.send_main_command("run", speed):
+            self.signals.log_message.emit(f"→ ht/cmd/0: run {speed}")
+
+    def _on_main_stop(self):
+        """向独立主控发送停止，由主控联动机器人和相机。"""
+        if not self.client.is_connected():
+            self.signals.log_message.emit("主控停止失败：MQTT 未连接")
+            return
+        if self.client.send_main_command("stop"):
+            self.signals.log_message.emit("→ ht/cmd/0: stop")
 
     # ============ 连接逻辑 ============
     def _on_connect_clicked(self):
@@ -903,6 +959,7 @@ class ConveyorPage(BasePage):
 
         # 网络连接行：主控与 Broker 的存活状态（本地断开则必然显示断开）
         self._refresh_network_status()
+        self._refresh_main_status()
 
     def _on_status(self, data):
         """
@@ -964,11 +1021,15 @@ class ConveyorPage(BasePage):
             device_id: 设备号
             state: "online" / "offline"
 
-        只关心传送带控制板（设备号 1），其他设备的存活由各自页面处理
+        设备号 0 是独立主控，设备号 1 是传送带控制板。
         """
+        if device_id == "0":
+            self._refresh_main_status()
+            self.signals.log_message.emit(f"独立主控存活: {state}")
+            return
         if device_id != self.AVAIL_DEVICE:
             return
-        self.signals.log_message.emit(f"主控存活: {state}")
+        self.signals.log_message.emit(f"传送带控制板存活: {state}")
         self._refresh_network_status()
 
     def _refresh_network_status(self):
@@ -990,6 +1051,16 @@ class ConveyorPage(BasePage):
             lbl.setText("断开")
             lbl.setStyleSheet(self._pill(theme.RED))
         self._refresh_camera_status()
+
+    def _refresh_main_status(self):
+        """显示独立主控 ht/avail/0 的在线状态。"""
+        online = (
+            self.client.is_connected()
+            and self.client.get_avail("0") == "online"
+        )
+        label = self.main_status_labels["连接状态"]
+        label.setText("已连接" if online else "断开")
+        label.setStyleSheet(self._pill("#07C160" if online else theme.RED))
 
     # ============ 状态更新显示 ============
     def _update_display(self, data):

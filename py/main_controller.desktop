@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=主控程序
+Comment=传送带、视觉、机器人 MQTT 独立主控
+Exec=/home/chow/桌面/9_15ubuntu/py/run_main_controller.sh
+Icon=utilities-terminal
+Terminal=true
+StartupNotify=true
+Categories=Utility;
