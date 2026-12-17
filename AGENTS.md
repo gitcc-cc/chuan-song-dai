@@ -116,7 +116,7 @@ HP60C 驱动需要单独编译到 ROS2 工作区。
 1. **产线控制中心**：`py/ui/pages/conveyor_page.py`
    - MQTT 连接入口。
    - 传送带、转盘控制。
-   - 传送带/相机状态卡片。
+   - 按站号 0～3 排列主控、传送带、相机、机器人状态卡片，在线状态和 CMD/STATUS 日志。
    - `ht/cmd/1`、`ht/status/1`、`ht/cmd/2`、`ht/status/2` 日志。
 2. **相机界面**：`py/ui/pages/production_page.py`
    - C1～C4 预览和检测/扫码控制。
@@ -258,7 +258,8 @@ ROS2 RGB + depth
 
 - C1 为源相机，C2 为目标相机。
 - 使用 `cv2.findHomography(..., cv2.RANSAC)` 计算平面映射。
-- 每个物料规格独立保存长、宽、高、对应点、矩阵和误差。
+- 双相机只保存一套对应点、正反映射矩阵和误差，不按物料规格复制。
+- 物料规格名称直接复用颜色标定中的大小规格，不由双相机页面新建。
 - 至少 4 组不共线点，建议 9～16 组以上。
 - 保存正向和逆向 Homography、RANSAC 内外点和重投影误差。
 - 只有 RMS 误差和有效点数量都合格才算标定成功。
@@ -283,7 +284,8 @@ ROS2 RGB + depth
 - `py/config/camera_config.json`：窗口和通用配置。
 - `py/config/color_samples.json`：颜色、样本、HSV、规格。
 - `py/config/binary_calibration.json`：二值化范围。
-- `py/config/dual_camera_calibration.json`：双相机规格和矩阵。
+- `py/config/dual_camera_calibration.json`：一套双相机对应点和矩阵。
+- `py/config/robot_point_calibration.json`：一套像素→机器人标定和各规格物块高度。
 - `py/config/main_controller_state.json`：主控订单号。
 - `py/config/order_history.json`：订单状态流水。
 - 样本图片分别位于 `color_samples/imgs/` 和 `binary_samples/imgs/`。

@@ -34,8 +34,17 @@ class SlotConfigPanel(QWidget):
     # 信号定义（用于与其他组件通信）
     camera_changed = pyqtSignal(int, int)    # 摄像头变更信号：(槽位ID, 摄像头索引)
     param_changed = pyqtSignal(int, str, float)  # 参数变更信号：(槽位ID, 参数名, 参数值)
+    resolution_changed = pyqtSignal(int, str)  # 分辨率变更信号：(槽位ID, "宽x高")
     depth_mode_changed = pyqtSignal(int, bool)   # 深度模式变更信号：(槽位ID, 是否启用)
     restart_camera_clicked = pyqtSignal(int)     # 手动重启相机节点：(槽位ID)
+
+    RESOLUTION_PRESETS = (
+        ("摄像头默认", ""),
+        ("480P (640×480)", "640x480"),
+        ("720P (1280×720)", "1280x720"),
+        ("1080P (1920×1080)", "1920x1080"),
+        ("2K (2560×1440)", "2560x1440"),
+    )
 
     # 面板样式：与 CalibPanel/SettingsPanel 同款深色系（黄标题 + 深底控件）
     _STYLE = """
@@ -124,6 +133,26 @@ class SlotConfigPanel(QWidget):
         cam_row.addWidget(self.cam_combo, stretch=1)  # 拉伸填充
         group_layout.addLayout(cam_row)
 
+        resolution_row = QHBoxLayout()
+        resolution_row.addWidget(QLabel("分辨率:"))
+        self.resolution_combo = QComboBox()
+        self.resolution_combo.setMinimumWidth(120)
+        self.resolution_combo.setToolTip(
+            "普通 RGB 相机输出分辨率。\n"
+            "选择“摄像头默认”时不指定分辨率，由驱动返回实际默认格式。\n"
+            "硬件不支持所选模式时，OpenCV 会回退到摄像头默认格式。"
+        )
+        if self._depth_locked:
+            self.resolution_combo.addItem("由 HP60C 驱动决定", "driver")
+            self.resolution_combo.setEnabled(False)
+        else:
+            for label, value in self.RESOLUTION_PRESETS:
+                self.resolution_combo.addItem(label, value)
+            self.resolution_combo.currentIndexChanged.connect(
+                self._on_resolution_changed)
+        resolution_row.addWidget(self.resolution_combo, stretch=1)
+        group_layout.addLayout(resolution_row)
+
         # 手动重启相机节点（仅1号槽位；运行中拔插后用，无自动重连）
         if self._slot_id == 1:
             self.btn_restart_cam = QPushButton("重启相机")
@@ -207,6 +236,12 @@ class SlotConfigPanel(QWidget):
         """点击「重启相机」按钮"""
         self.restart_camera_clicked.emit(self._slot_id)
 
+    def _on_resolution_changed(self, index: int):
+        """普通 RGB 相机分辨率变化后通知页面保存，必要时重启预览。"""
+        if index < 0 or self._depth_locked:
+            return
+        self.resolution_changed.emit(self._slot_id, self.get_resolution())
+
     def set_restart_enabled(self, enabled: bool):
         """启用/禁用重启按钮（重启过程中禁用，防重复点击）"""
         self.btn_restart_cam.setEnabled(enabled)
@@ -276,7 +311,10 @@ class SlotConfigPanel(QWidget):
 
     def get_params(self) -> dict:
         """获取当前所有配置参数（YOLO 参数仅 yolo_params 槽位，扫码间隔仅 2/3 槽）"""
-        params = {"camera_index": self.get_camera_index()}
+        params = {
+            "camera_index": self.get_camera_index(),
+            "resolution": self.get_resolution(),
+        }
         if self._yolo_params:
             params["conf"] = self.slider_conf.get_value()
             params["iou"] = self.slider_iou.get_value()
@@ -311,6 +349,17 @@ class SlotConfigPanel(QWidget):
                         self._depth_active = False
                         break
             self.cam_combo.blockSignals(False)  # 恢复信号
+        if not self._depth_locked:
+            resolution = params.get("resolution", "1280x720")
+            resolution = "1280x720" if resolution is None else str(resolution)
+            self.resolution_combo.blockSignals(True)
+            preset_index = 0
+            for i in range(self.resolution_combo.count()):
+                if self.resolution_combo.itemData(i) == resolution:
+                    preset_index = i
+                    break
+            self.resolution_combo.setCurrentIndex(preset_index)
+            self.resolution_combo.blockSignals(False)
         # 设置各滑块（YOLO 参数只有 yolo_params 槽位有滑块才设）
         if "conf" in params and self.slider_conf is not None:
             self.slider_conf.set_value(params["conf"], emit=False)
@@ -320,3 +369,12 @@ class SlotConfigPanel(QWidget):
             self.slider_inf_interval.set_value(float(params["inference_interval"]), emit=False)
         if "qr_interval" in params and self.slider_qr_interval is not None:
             self.slider_qr_interval.set_value(float(params["qr_interval"]), emit=False)
+
+    def get_resolution(self) -> str:
+        """返回普通 RGB 相机分辨率配置；深度槽位固定为 driver。"""
+        if self._depth_locked:
+            return "driver"
+        index = self.resolution_combo.currentIndex()
+        if index < 0:
+            return "1280x720"
+        return str(self.resolution_combo.itemData(index) or "")

@@ -43,6 +43,78 @@ _CAM_LOG = "/tmp/hp60c_camera.log"
 _ROS_SETUP = "/opt/ros/humble/setup.bash"
 _IDLE_TIMEOUT_SECONDS = 10 * 60
 _IDLE_CHECK_INTERVAL_MS = 30 * 1000
+_DEFAULT_CAMERA_RESOLUTION = (1280, 720)
+_YOLO_STABLE_MIN_IOU = 0.85
+_YOLO_STABLE_MIN_CENTER_PX = 8.0
+_YOLO_STABLE_CENTER_RATIO = 0.05
+
+
+def parse_camera_resolution(value) -> tuple[int, int]:
+    """把配置里的分辨率转换成 OpenCV 请求值；空值表示摄像头默认格式。"""
+    if value in (None, "", "default", "camera_default", "driver"):
+        return 0, 0
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        try:
+            width, height = int(value[0]), int(value[1])
+            return (width, height) if width > 0 and height > 0 else (0, 0)
+        except (TypeError, ValueError):
+            return _DEFAULT_CAMERA_RESOLUTION
+    try:
+        width_text, height_text = str(value).lower().split("x", 1)
+        width, height = int(width_text), int(height_text)
+        return (width, height) if width > 0 and height > 0 else (0, 0)
+    except (TypeError, ValueError):
+        return _DEFAULT_CAMERA_RESOLUTION
+
+
+def is_yolo_bbox_stable(previous_bbox, current_bbox) -> bool:
+    """判断相邻两次 YOLO 框是否已经基本保持不动。"""
+    try:
+        previous = [float(value) for value in previous_bbox]
+        current = [float(value) for value in current_bbox]
+    except (TypeError, ValueError):
+        return False
+    if len(previous) != 4 or len(current) != 4:
+        return False
+    if not all(math.isfinite(value) for value in previous + current):
+        return False
+
+    px1, py1, px2, py2 = previous
+    cx1, cy1, cx2, cy2 = current
+    previous_width, previous_height = px2 - px1, py2 - py1
+    current_width, current_height = cx2 - cx1, cy2 - cy1
+    if previous_width <= 0 or previous_height <= 0 or \
+            current_width <= 0 or current_height <= 0:
+        return False
+
+    intersection_width = max(0.0, min(px2, cx2) - max(px1, cx1))
+    intersection_height = max(0.0, min(py2, cy2) - max(py1, cy1))
+    intersection_area = intersection_width * intersection_height
+    union_area = (
+        previous_width * previous_height
+        + current_width * current_height
+        - intersection_area
+    )
+    iou = intersection_area / union_area if union_area > 0 else 0.0
+    if iou < _YOLO_STABLE_MIN_IOU:
+        return False
+
+    previous_center_x = (px1 + px2) / 2.0
+    previous_center_y = (py1 + py2) / 2.0
+    current_center_x = (cx1 + cx2) / 2.0
+    current_center_y = (cy1 + cy2) / 2.0
+    center_distance = math.hypot(
+        current_center_x - previous_center_x,
+        current_center_y - previous_center_y,
+    )
+    reference_size = max(
+        previous_width, previous_height, current_width, current_height
+    )
+    center_tolerance = max(
+        _YOLO_STABLE_MIN_CENTER_PX,
+        reference_size * _YOLO_STABLE_CENTER_RATIO,
+    )
+    return center_distance <= center_tolerance
 
 
 def restart_camera_node() -> None:
@@ -96,7 +168,9 @@ class SlotCameraOpenThread(QThread):
     opened = pyqtSignal(int, object)  # (slot_id, camera) - 成功时发射，传递槽位ID和摄像头对象
     failed = pyqtSignal(int, str)     # (slot_id, error)  - 失败时发射，传递槽位ID和错误信息
 
-    def __init__(self, slot_id: int, camera: OpenCVCamera, camera_index: int, parent=None):
+    def __init__(self, slot_id: int, camera: OpenCVCamera, camera_index: int,
+                 resolution: tuple[int, int] = _DEFAULT_CAMERA_RESOLUTION,
+                 parent=None):
         """
         初始化线程
         参数：
@@ -109,14 +183,16 @@ class SlotCameraOpenThread(QThread):
         self._slot_id = slot_id
         self._camera = camera
         self._camera_index = camera_index
+        self._width, self._height = resolution
 
     def run(self):
         """
         线程执行体：尝试打开摄像头
         这个方法在新线程中执行，不会阻塞主线程
         """
-        # 优先 720p；不支持时 OpenCVCamera.open() 内部回退设备默认分辨率
-        ok = self._camera.open(self._camera_index, width=1280, height=720, fps=30)
+        # 指定分辨率失败时，OpenCVCamera.open() 内部回退设备默认分辨率。
+        ok = self._camera.open(
+            self._camera_index, width=self._width, height=self._height, fps=30)
         if ok:
             # 打开成功，发射 opened 信号，传递槽位ID和摄像头对象
             self.opened.emit(self._slot_id, self._camera)
@@ -412,7 +488,10 @@ class ProductionManager(QObject):
 
         # 异步打开摄像头：创建摄像头对象和线程
         camera = OpenCVCamera()
-        thread = SlotCameraOpenThread(slot_id, camera, camera_index)
+        width, height = parse_camera_resolution(
+            params.get("resolution", "1280x720"))
+        thread = SlotCameraOpenThread(
+            slot_id, camera, camera_index, resolution=(width, height))
         # 连接信号：线程完成时调用对应的处理函数
         thread.opened.connect(self._on_slot_camera_opened)
         thread.failed.connect(self._on_slot_camera_failed)
@@ -474,6 +553,9 @@ class ProductionManager(QObject):
             lambda task_id, s=slot_id: self._on_scan_task_expired(s, task_id))
 
         self._workers[idx] = worker
+        actual_width, actual_height = camera.get_resolution()
+        print(f"[ProductionManager] 槽位{slot_id}: 实际输出分辨率 "
+              f"{actual_width}x{actual_height}")
         self._running[idx] = True
         self._apply_pending_auto_scan_roi(slot_id, worker)
         worker.start_preview()  # 启动预览，开始显示视频流
@@ -1150,7 +1232,8 @@ class ProductionManager(QObject):
         self._send_task_status(data or {}, "error", code=code, message=message)
 
     def _send_task_status(self, task: dict, status: str, code: str = None,
-                          message: str = "", codes: list = None):
+                          message: str = "", codes: list = None,
+                          result: dict = None):
         if not self._mqtt:
             return
         payload = {
@@ -1170,6 +1253,8 @@ class ProductionManager(QObject):
             payload["message"] = message
         if codes is not None:
             payload["codes"] = codes
+        if result:
+            payload.update(result)
         self._mqtt.send_prod_status(payload)
 
     # ============ 正式 JSON MQTT 任务状态机 ============
@@ -1214,6 +1299,7 @@ class ProductionManager(QObject):
             "slot_id": slot_id,
             "task_type": "yolo" if slot_id == 1 else "scan",
             "state": "starting",
+            "previous_yolo_bbox": None,
         }
         self._active_task = task
         self.touch_activity()
@@ -1313,18 +1399,22 @@ class ProductionManager(QObject):
             return
         valid = [d for d in detections if d.get("bbox") and len(d["bbox"]) == 4]
         if not valid:
+            task["previous_yolo_bbox"] = None
             return
         best = max(valid, key=lambda d: float(d.get("conf", 0) or 0))
+        bbox = best["bbox"]
+        previous_bbox = task.get("previous_yolo_bbox")
+        task["previous_yolo_bbox"] = list(bbox)
+        if previous_bbox is None or not is_yolo_bbox_stable(previous_bbox, bbox):
+            return
         from vision.color_samples import get_color_sample_store
         store = get_color_sample_store()
         color = store.classify_color(best.get("hsv"))
         area = best.get("px_area")
         if not area:
-            bbox = best["bbox"]
             area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
         size = store.classify_spec(
             color, area=area, depth_mm=best.get("depth_mm"))
-        bbox = best["bbox"]
         angle = best.get("angle")
         try:
             angle = round(float(angle), 2) if angle is not None else 0.0
@@ -1340,6 +1430,28 @@ class ProductionManager(QObject):
             },
             "angle": angle,
         }
+        try:
+            from vision.robot_point_calibration import (
+                get_robot_point_calibration_store,
+            )
+            robot_store = get_robot_point_calibration_store()
+            target = robot_store.map_target(
+                best.get("spec") or size or "",
+                result["position"]["x"],
+                result["position"]["y"],
+                angle,
+            )
+            result["robot_target"] = (
+                {
+                    "coordinate_type": "millimeter",
+                    **target,
+                }
+                if target
+                else None
+            )
+        except Exception as exc:
+            print(f"[机器人点位标定] 映射失败: {exc}")
+            result["robot_target"] = None
         self._finish_task(task, result)
 
     def _on_slot_qr(self, slot_id: int, qr_results: list) -> None:
@@ -1377,23 +1489,15 @@ class ProductionManager(QObject):
                 area=area,
                 depth_mm=det.get("depth_mm"))
         dual_store = get_dual_calibration_store()
-        spec = None
-        for item in dual_store.list_specs():
-            if item.get("name") == det.get("spec"):
-                spec = item
-                break
-        if spec is None:
-            active_id = dual_store.active_spec_id()
-            spec = next((item for item in dual_store.list_specs()
-                         if item.get("id") == active_id), None)
-        if not spec or spec.get("status") != "calibrated":
+        calibration = dual_store.get_calibration()
+        if calibration.get("status") != "calibrated":
             self.clear_auto_scan_roi(2)
             self.mapped_roi_changed.emit(2, None)
             return
         source = self._worker_for_slot(1)
         target = self._worker_for_slot(2)
         result = dual_store.map_bbox(
-            spec["id"], bbox,
+            bbox,
             source.frame_size() if source else None,
             target.frame_size() if target else None)
         if not result:

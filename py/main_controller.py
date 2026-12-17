@@ -89,8 +89,8 @@ def display_size(value: Any) -> str:
     return text or "未知"
 
 
-def warehouse_for(color: Any, size: Any) -> tuple[str, str, str]:
-    """返回仓库代码、机器人点位、仓库显示名。未知统一进入 g10。"""
+def warehouse_for(color: Any, size: Any) -> tuple[str, str]:
+    """返回仓库代码和机器人点位。未知统一进入 g10。"""
     color_text = str(color or "").lower()
     size_text = str(size or "").lower()
     letter = "A" if ("red" in color_text or "红" in color_text) else (
@@ -103,10 +103,9 @@ def warehouse_for(color: Any, size: Any) -> tuple[str, str, str]:
     else:
         digit = ""
     if not letter or not digit:
-        return "G10", "g10", "人工复检库"
+        return "G10", "g10"
     code = f"{letter}{digit}"
-    names = {"A0": "库1", "A1": "库2", "B0": "库3", "B1": "库4"}
-    return code, WAREHOUSE_POINTS[code], names[code]
+    return code, WAREHOUSE_POINTS[code]
 
 
 class MainControllerState:
@@ -152,7 +151,6 @@ class MainControllerService:
         state_path: Optional[Path] = None,
         c1_timeout_s: float = 15.0,
         c2_timeout_s: float = 5.0,
-        robot_timeout_s: float = 30.0,
         transport_timeout_s: float = 60.0,
     ):
         self.broker = broker
@@ -162,7 +160,6 @@ class MainControllerService:
         )
         self.c1_timeout_s = c1_timeout_s
         self.c2_timeout_s = c2_timeout_s
-        self.robot_timeout_s = robot_timeout_s
         self.transport_timeout_s = transport_timeout_s
 
         self.client = mqtt.Client(
@@ -255,7 +252,6 @@ class MainControllerService:
             "position": self.task.get("position"),
             "angle": self.task.get("angle"),
             "warehouse": self.task.get("warehouse"),
-            "warehouse_name": self.task.get("warehouse_name"),
         }
         payload.update(extra)
         self._publish(TOPIC_MAIN_STATUS, payload, retain=True)
@@ -305,14 +301,13 @@ class MainControllerService:
             "codes": ["待检测"],
             "position": None,
             "angle": None,
+            "robot_target": None,
             "warehouse": None,
-            "warehouse_name": None,
         }
         self.face_index = 0
         self.face_camera_index = 0
         self.robot_target = ""
         self.face_camera_id = ""
-        self._publish_main_status("待检测")
         self._publish(TOPIC_BELT_CMD, f"speed {self.speed}")
         self._publish(TOPIC_BELT_CMD, "tt fwd")
         self._publish(TOPIC_BELT_CMD, "belt auto")
@@ -375,6 +370,7 @@ class MainControllerService:
             self.task["size"] = display_size(data.get("size"))
             self.task["position"] = data.get("position")
             self.task["angle"] = data.get("angle")
+            self.task["robot_target"] = data.get("robot_target")
             self._publish_main_status("C1识别完成")
             self._start_c2("检测工位1扫码中", PHASE_WAIT_C2_INITIAL)
             return
@@ -389,12 +385,29 @@ class MainControllerService:
             self._complete_with_codes(codes)
 
     def _start_pick(self) -> None:
-        """先到 g1 取料位抓取物料，机器人自行读取 C1 的位置和角度。"""
-        self._publish(TOPIC_ROBOT_CMD, "go g1")
+        """先到 g1 取料位抓取物料，带本次像素标定得到的末端目标。"""
+        robot_target = self.task.get("robot_target")
+        if robot_target:
+            self._publish(TOPIC_ROBOT_CMD, {
+                "command": "go",
+                "program": "g1",
+                "robot_target": {
+                    "x": robot_target.get("x"),
+                    "y": robot_target.get("y"),
+                    "z": robot_target.get("z"),
+                    "rotation_deg": robot_target.get("rotation_deg"),
+                    "height_mm": robot_target.get(
+                        "height_mm", robot_target.get("z")
+                    ),
+                },
+                "position_unit": "mm",
+            })
+        else:
+            self._publish(TOPIC_ROBOT_CMD, "go g1")
         self._publish_main_status("取料中")
         self.robot_target = "pick"
         self.phase = PHASE_WAIT_ROBOT_PICK
-        self.deadline = time.monotonic() + self.robot_timeout_s
+        self.deadline = 0.0
 
     def _start_face(self, index: int) -> None:
         if index >= len(FACE_POINTS):
@@ -406,7 +419,7 @@ class MainControllerService:
         self._publish_main_status("转运中", face=index + 1)
         self.robot_target = "face"
         self.phase = PHASE_WAIT_ROBOT_FACE
-        self.deadline = time.monotonic() + self.robot_timeout_s
+        self.deadline = 0.0
 
     def _start_face_camera(self, camera_index: int) -> None:
         if camera_index >= len(FACE_SCAN_CAMERAS):
@@ -433,9 +446,8 @@ class MainControllerService:
 
     def _complete_with_codes(self, codes: list[str]) -> None:
         self.task["codes"] = codes
-        warehouse, point, name = warehouse_for(self.task["color"], self.task["size"])
+        warehouse, point = warehouse_for(self.task["color"], self.task["size"])
         self.task["warehouse"] = warehouse
-        self.task["warehouse_name"] = name
         if warehouse == "G10":
             self._start_manual_review()
             return
@@ -443,18 +455,17 @@ class MainControllerService:
         self._publish(TOPIC_ROBOT_CMD, f"go {point}")
         self.robot_target = "warehouse"
         self.phase = PHASE_WAIT_ROBOT_FINAL
-        self.deadline = time.monotonic() + self.robot_timeout_s
+        self.deadline = 0.0
 
     def _start_manual_review(self) -> None:
         if not self.task.get("codes") or self.task.get("codes") == ["待检测"]:
             self.task["codes"] = ["未识别"]
         self.task["warehouse"] = "G10"
-        self.task["warehouse_name"] = "人工复检库"
         self._publish_main_status("人工复检中")
         self._publish(TOPIC_ROBOT_CMD, "go g10")
         self.robot_target = "manual"
         self.phase = PHASE_WAIT_ROBOT_FINAL
-        self.deadline = time.monotonic() + self.robot_timeout_s
+        self.deadline = 0.0
 
     def _finish_task(self) -> None:
         self._publish_main_status("入库完成")
@@ -479,8 +490,6 @@ class MainControllerService:
         elif self.phase == PHASE_WAIT_FACE_SCAN:
             self._stop_camera(self.face_camera_id)
             self._start_face_camera(self.face_camera_index + 1)
-        else:
-            self._abort_task("机器人动作超时")
 
     def _abort_task(self, reason: str) -> None:
         had_task = bool(self.task)

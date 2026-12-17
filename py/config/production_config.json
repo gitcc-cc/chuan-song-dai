@@ -11,6 +11,7 @@
   "active_slot": 1,
   "slot_1": {
     "camera_index": -2,
+    "resolution": "driver",
     "conf": 0.5,
     "iou": 0.24,
     "inference_interval": 1,
@@ -18,17 +19,20 @@
   },
   "slot_2": {
     "camera_index": 0,
+    "resolution": "1280x720",
     "qr_interval": 5,
     "scan_region": null
   },
   "slot_3": {
     "camera_index": -1,
+    "resolution": "1280x720",
     "qr_interval": 1,
     "scan_region": null
   },
   "detect_region": null,
   "slot_4": {
     "camera_index": -1,
+    "resolution": "1280x720",
     "qr_interval": 1,
     "scan_region": null
   },

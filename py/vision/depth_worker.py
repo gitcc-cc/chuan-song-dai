@@ -115,6 +115,7 @@ class DepthWorker(QThread):
         self._conf_threshold = 0.5    # 置信度阈值：低于此值的检测结果会被过滤
         self._iou_threshold = 0.45    # IoU 阈值：用于非极大值抑制（NMS），去除重叠框
         self._inference_enabled = False  # 是否启用 YOLO 推理（默认关闭，由外部开启）
+        self._one_shot = False          # 单次推理请求：机器人标定按按钮触发
         self._qr_enabled = False      # 是否启用二维码解码（默认关闭）
         self._inference_interval = 1  # 推理间隔：每隔几帧进行一次推理（1=每帧都推理）
         self._qr_interval = 1         # 二维码解码间隔：每隔几帧解码一次
@@ -294,6 +295,7 @@ class DepthWorker(QThread):
         """
         self._mutex.lock()
         self._inference_enabled = True
+        self._one_shot = False
         self._mutex.unlock()
 
     def disable_inference(self):
@@ -305,6 +307,12 @@ class DepthWorker(QThread):
         """
         self._mutex.lock()
         self._inference_enabled = False
+        self._mutex.unlock()
+
+    def trigger_once(self):
+        """只对下一帧执行一次 YOLO 推理，不开启连续检测。"""
+        self._mutex.lock()
+        self._one_shot = True
         self._mutex.unlock()
 
     def last_infer_data(self):
@@ -653,6 +661,7 @@ class DepthWorker(QThread):
             self._mutex.lock()
             running = self._running
             inference_enabled = self._inference_enabled
+            one_shot = self._one_shot
             qr_enabled = self._qr_enabled
             inf_interval = self._inference_interval
             qr_interval = self._qr_interval
@@ -709,7 +718,14 @@ class DepthWorker(QThread):
             # YOLO 推理逻辑
             # should_infer: 是否应该在这一帧进行推理
             # 条件：推理已启用 且 帧计数是推理间隔的倍数
-            should_infer = inference_enabled and (self._frame_count % inf_interval == 0)
+            should_infer = (
+                one_shot
+                or (inference_enabled and self._frame_count % inf_interval == 0)
+            )
+            if one_shot:
+                self._mutex.lock()
+                self._one_shot = False
+                self._mutex.unlock()
             detections = []
 
             # 检测区域（归一化 → 像素框）：整帧推理后只保留中心点在区域内的框。

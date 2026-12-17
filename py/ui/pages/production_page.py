@@ -74,12 +74,14 @@ from ui.widgets.binary_calib_panel import BinaryCalibPanel
 from ui.widgets.settings_panel import SettingsPanel
 # DualCameraCalibrationDialog: C1/C2 双相机平面标定覆盖弹窗
 from ui.widgets.dual_camera_calibration import DualCameraCalibrationDialog
+from ui.widgets.robot_point_calibration import RobotPointCalibrationDialog
 # get_color_sample_store: 颜色样本库全局单例（config/color_samples.json）
 from vision.color_samples import get_color_sample_store
 # get_binary_calibration_store: HSV 二值化标定全局单例
 from vision.binary_calibration import get_binary_calibration_store
 # get_dual_calibration_store: 双相机标定数据持久化（config/dual_camera_calibration.json）
 from vision.dual_calibration import get_dual_calibration_store
+from vision.robot_point_calibration import get_robot_point_calibration_store
 # ProductionManager: 产线管理器（单例），负责模型加载、Worker 启停、MQTT 收发
 # RestartCameraThread: 后台重启深度相机 ROS2 节点的线程
 from vision.production_manager import (
@@ -325,6 +327,9 @@ class ProductionPage(BasePage):
         self._dual_store = get_dual_calibration_store()
         self._dual_dialog = None
         self._dual_restore_slot_id = None
+        self._robot_point_store = get_robot_point_calibration_store()
+        self._robot_calib_dialog = None
+        self._robot_restore_slot_id = None
         self._last_c1_bbox = None
         self._mapping_seq = 0
         self._last_mapped_scan_roi = None
@@ -448,6 +453,7 @@ class ProductionPage(BasePage):
             panel = SlotConfigPanel(slot_id=i + 1, yolo_params=(i == 0))
             panel.camera_changed.connect(self._on_camera_selected)
             panel.param_changed.connect(self._on_param_changed)
+            panel.resolution_changed.connect(self._on_resolution_changed)
             panel.depth_mode_changed.connect(self._on_depth_mode_changed)
             panel.restart_camera_clicked.connect(self._on_restart_camera)
             self._slot_config_panels.append(panel)
@@ -561,6 +567,14 @@ class ProductionPage(BasePage):
         self.btn_dual_calib.clicked.connect(self._open_dual_calibration)
         toolbar_layout.addWidget(self.btn_dual_calib)
 
+        # --- 机器人点位标定入口（双相机标定右侧） ---
+        self.btn_robot_calib = QPushButton()
+        self.btn_robot_calib.setFixedSize(48, 48)
+        self.btn_robot_calib.setStyleSheet(theme.toggle_btn())
+        self.btn_robot_calib.setToolTip("机器人点位标定：C1 像素 → 机器人 XYZ / 旋转角")
+        self.btn_robot_calib.clicked.connect(self._open_robot_calibration)
+        toolbar_layout.addWidget(self.btn_robot_calib)
+
         # --- 分隔线 ---
         sep_fa = QFrame()
         sep_fa.setFrameShape(QFrame.Shape.VLine)
@@ -575,7 +589,12 @@ class ProductionPage(BasePage):
         toolbar_layout.addWidget(QLabel("预览"))
         self.combo_preview = QComboBox()
         self.combo_preview.setFixedHeight(32)
-        self.combo_preview.setMinimumWidth(150)
+        self.combo_preview.setMinimumWidth(220)
+        self.combo_preview.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_preview.setMinimumContentsLength(24)
+        self.combo_preview.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.combo_preview.setToolTip("选择要预览的相机：绑定中的槽位直接激活；未绑定的绑到当前槽")
         self.combo_preview.activated.connect(self._on_preview_cam_selected)
         toolbar_layout.addWidget(self.combo_preview)
@@ -598,14 +617,13 @@ class ProductionPage(BasePage):
             lambda _checked=False: self._on_open_settings())
         toolbar_layout.addWidget(self.btn_settings)
 
-        # --- XY 坐标显示开关（图标化） ---
-        self.btn_show_xy = QPushButton()
-        self.btn_show_xy.setCheckable(True)
-        self.btn_show_xy.setFixedSize(48, 48)
-        self.btn_show_xy.setStyleSheet(theme.toggle_btn())
-        self.btn_show_xy.setToolTip("显示/隐藏坐标")
-        self.btn_show_xy.clicked.connect(self._on_toggle_xy)
-        toolbar_layout.addWidget(self.btn_show_xy)
+        # --- 当前槽位预览旋转（图标化） ---
+        self.btn_rotate_preview = QPushButton()
+        self.btn_rotate_preview.setFixedSize(48, 48)
+        self.btn_rotate_preview.setStyleSheet(theme.toggle_btn())
+        self.btn_rotate_preview.setToolTip("顺时针旋转当前槽位预览画面 90°")
+        self.btn_rotate_preview.clicked.connect(self._on_rotate_preview)
+        toolbar_layout.addWidget(self.btn_rotate_preview)
 
         # --- 截图（图标钮，和模型/设置/XY 一组） ---
         # 软件内部 grab 抓真实渲染（含框/标签/缩放），RDK 无系统截图软件也能用
@@ -639,7 +657,6 @@ class ProductionPage(BasePage):
         self.combo_display_mode.currentIndexChanged.connect(
             self._on_preview_display_mode_changed)
         self.combo_display_mode.hide()
-        toolbar_layout.addWidget(self.combo_display_mode)
 
         # --- 扫码模式（全局三档，与相机页共享同一 config） ---
         # qr=只认二维码（默认，最省）；barcode=只认条形码；all=全部尝试
@@ -661,7 +678,8 @@ class ProductionPage(BasePage):
         # --- 状态提示（小日志）：下拉右侧，临时消息 3 秒后消失 ---
         self.lbl_status = QLabel("")
         self.lbl_status.setStyleSheet("color: #666; font-size: 11px; padding: 0 8px;")
-        self.lbl_status.setMinimumWidth(110)
+        self.lbl_status.setMinimumWidth(80)
+        self.lbl_status.setMaximumWidth(180)
         toolbar_layout.addWidget(self.lbl_status)
         self._status_timer = QTimer(self)
         self._status_timer.setSingleShot(True)
@@ -688,6 +706,7 @@ class ProductionPage(BasePage):
         self._slot_switch_labels = ("xj1", "xj2", "xj3", "xj4")
         self._active_slot_id = 1  # 默认 xj1（后面 on_show 按配置恢复）
         self._slot_scan_regions: list = [None] * SLOT_COUNT
+        self._slot_preview_rotations: list = [0] * SLOT_COUNT
 
 
         # --- 运行日志 / 通讯日志 ---
@@ -742,7 +761,12 @@ class ProductionPage(BasePage):
         self.lbl_preview_slot = QLabel("槽位xj1 · 相机：未激活")
         self.lbl_preview_slot.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_preview_slot.setStyleSheet("font-weight: bold; font-size: 12px; padding: 2px;")
-        layout.addWidget(self.lbl_preview_slot)
+        preview_header = QHBoxLayout()
+        preview_header.setContentsMargins(0, 0, 0, 0)
+        preview_header.setSpacing(8)
+        preview_header.addWidget(self.lbl_preview_slot, stretch=1)
+        preview_header.addWidget(self.combo_display_mode)
+        layout.addLayout(preview_header)
         # 截图按钮在顶部工具栏末尾；页面级键盘快捷键在此挂接
         self._shot_shortcut = QShortcut(QKeySequence("Ctrl+Shift+S"), self)
         self._shot_shortcut.activated.connect(self._on_screenshot)
@@ -982,18 +1006,20 @@ class ProductionPage(BasePage):
             return
         self._qta_color_on = "#ffffff"   # checked 绿底白图标
         self._qta_color_off = "#333"   # 未选中黑灰（对齐相机页）
-        for _b in (self.btn_settings, self.btn_show_xy,
+        for _b in (self.btn_settings, self.btn_rotate_preview,
                    self.btn_func_detect, self.btn_func_scan,
                    self.btn_color_calib, self.btn_binary_calib,
-                   self.btn_dual_calib, self.btn_screenshot):
+                   self.btn_dual_calib, self.btn_robot_calib, self.btn_screenshot):
             _b.setIconSize(_b.size() * 0.6)  # 48px 按钮 → 图标 ~29px（对齐相机页）
         self.btn_settings.setIcon(qta.icon("fa5s.cog", color="#333", scale_factor=1.2))
-        self.btn_show_xy.setIcon(qta.icon("fa5s.map-marker", color="#333", scale_factor=1.2))
+        self.btn_rotate_preview.setIcon(
+            qta.icon("fa5s.redo", color="#333", scale_factor=1.2))
         self.btn_func_detect.setIcon(qta.icon("fa5s.bullseye", color="#333", scale_factor=1.2))
         self.btn_func_scan.setIcon(qta.icon("fa5s.qrcode", color="#333", scale_factor=1.2))
         self.btn_color_calib.setIcon(qta.icon("fa5s.palette", color="#ffffff", scale_factor=1.2))
         self.btn_binary_calib.setIcon(qta.icon("fa5s.th-large", color="#ffffff", scale_factor=1.2))
         self.btn_dual_calib.setIcon(qta.icon("fa5s.camera-retro", color="#333", scale_factor=1.2))
+        self.btn_robot_calib.setIcon(qta.icon("fa5s.robot", color="#333", scale_factor=1.2))
         self.btn_screenshot.setIcon(qta.icon("fa5s.camera", color="#333", scale_factor=1.2))
 
     def _refresh_func_button(self):
@@ -1258,7 +1284,7 @@ class ProductionPage(BasePage):
 
     def _open_dual_calibration(self):
         """打开覆盖当前软件窗口的 C1/C2 双相机标定弹窗。"""
-        if self._dual_dialog is not None:
+        if self._dual_dialog is not None or self._robot_calib_dialog is not None:
             return
         self._exit_calib("进入双相机标定")
         self._exit_binary_calib("进入双相机标定")
@@ -1285,6 +1311,37 @@ class ProductionPage(BasePage):
         self._dual_restore_slot_id = None
         self._activate_slot(restore_slot, reason="双相机标定返回")
         self._log("双相机标定窗口已返回产线控制")
+
+    def _open_robot_calibration(self):
+        """打开 C1 像素到机器人末端位置的标定弹窗。"""
+        if self._robot_calib_dialog is not None or self._dual_dialog is not None:
+            return
+        self._exit_calib("进入机器人点位标定")
+        self._exit_binary_calib("进入机器人点位标定")
+        self._robot_restore_slot_id = self._active_slot_id
+        self._release_previews_for_dual_calibration()
+        dialog = RobotPointCalibrationDialog(
+            self._robot_point_store,
+            get_color_sample_store(),
+            self._manager,
+            get_source_params=lambda: self._slot_config_panels[0].get_params(),
+            parent=self.window(),
+        )
+        window = self.window()
+        dialog.setGeometry(window.geometry())
+        dialog.finished.connect(self._on_robot_calibration_finished)
+        self._robot_calib_dialog = dialog
+        self._log("打开机器人点位标定（C1 像素 → 机器人 XYZ / 旋转角）")
+        dialog.exec()
+
+    def _on_robot_calibration_finished(self, _result=None):
+        self._robot_calib_dialog = None
+        restore_slot = getattr(
+            self, "_robot_restore_slot_id", self._active_slot_id
+        )
+        self._robot_restore_slot_id = None
+        self._activate_slot(restore_slot, reason="机器人点位标定返回")
+        self._log("机器人点位标定窗口已返回相机界面")
 
     def _release_previews_for_dual_calibration(self):
         """打开标定前释放所有产线预览相机，避免多路帧刷同一个预览控件。"""
@@ -1335,12 +1392,12 @@ class ProductionPage(BasePage):
             self._refresh_mapped_scan_roi_overlay()
             self._log("C1→C2 映射失败：检测框无效")
             return
-        spec = self._find_calibration_spec(det.get("spec"))
-        if not spec or spec.get("status") != "calibrated":
+        calibration = self._dual_store.get_calibration()
+        if calibration.get("status") != "calibrated":
             self._manager.clear_auto_scan_roi(2)
             self._last_mapped_scan_roi = None
             self._refresh_mapped_scan_roi_overlay()
-            self._log("C1→C2 映射失败：当前物料规格未标定")
+            self._log("C1→C2 映射失败：双相机尚未标定")
             return
         source_worker = (self._manager._depth_workers[0]
                          or self._manager._workers[0])
@@ -1348,8 +1405,7 @@ class ProductionPage(BasePage):
                          or self._manager._depth_workers[1])
         source_size = source_worker.frame_size() if source_worker else None
         target_size = target_worker.frame_size() if target_worker else None
-        result = self._dual_store.map_bbox(
-            spec["id"], bbox, source_size, target_size)
+        result = self._dual_store.map_bbox(bbox, source_size, target_size)
         if not result:
             self._manager.clear_auto_scan_roi(2)
             self._last_mapped_scan_roi = None
@@ -1366,15 +1422,6 @@ class ProductionPage(BasePage):
             return
         self._last_mapped_scan_roi = list(result["roi"])
         self._refresh_mapped_scan_roi_overlay()
-
-    def _find_calibration_spec(self, name: str):
-        specs = self._dual_store.list_specs()
-        if name:
-            for spec in specs:
-                if spec.get("name") == name:
-                    return spec
-        active_id = self._dual_store.active_spec_id()
-        return next((spec for spec in specs if spec.get("id") == active_id), None)
 
     def _on_calib_box_clicked(self, idx: int):
         """预览区标定点选检测框 → 面板显示信息并放行「添加样本」。"""
@@ -1564,6 +1611,8 @@ class ProductionPage(BasePage):
         if self._slot_views:
             self._slot_views[0].set_detect_region(
                 self._slot_scan_regions[slot_id - 1])
+            self._slot_views[0].set_rotation(
+                self._slot_preview_rotations[slot_id - 1])
             self._update_region_label(self._slot_scan_regions[slot_id - 1])
         # 检测列表切到该槽位的结果页
         self._slot_list_stack.setCurrentIndex(slot_id - 1)
@@ -2185,17 +2234,16 @@ class ProductionPage(BasePage):
             self.lbl_region.setText(
                 f"槽位xj{self._active_slot()} · 全画面（默认）")
 
-    def _on_toggle_xy(self):
-        """
-        点击「XY」按钮后执行 —— 切换所有 CameraView 的坐标显示。
-
-        坐标显示模式：鼠标悬停在预览画面上时，显示像素坐标 (x, y)。
-        这在调试检测框位置时很有用。
-        """
-        show = self.btn_show_xy.isChecked()
-        # 遍历所有槽位的 CameraView，统一设置坐标显示状态
-        for view in self._slot_views:
-            view.set_show_coords(show)
+    def _on_rotate_preview(self):
+        """顺时针旋转当前槽位预览 90°，角度按槽位独立记忆。"""
+        if not self._slot_views:
+            return
+        slot = self._active_slot()
+        idx = slot - 1
+        angle = (self._slot_preview_rotations[idx] + 90) % 360
+        self._slot_preview_rotations[idx] = angle
+        self._slot_views[0].set_rotation(angle)
+        self._log(f"槽位xj{slot}: 预览旋转 {angle}°")
 
     def _on_scan_mode_changed(self, text: str):
         """
@@ -2261,6 +2309,29 @@ class ProductionPage(BasePage):
             nested[param_name] = value
             self.config.set(f"slot_{slot_id}", nested)
         self.config.save()
+
+    def _on_resolution_changed(self, slot_id: int, resolution: str):
+        """保存普通 RGB 相机分辨率；正在预览时用新分辨率重新打开相机。"""
+        nested = self.config.get(f"slot_{slot_id}", {})
+        if not isinstance(nested, dict):
+            nested = {}
+        nested["resolution"] = resolution
+        self.config.set(f"slot_{slot_id}", nested)
+        self.config.save()
+
+        display = resolution or "摄像头默认"
+        self._log(f"槽位{slot_id}: 输出分辨率 {display}")
+        if not self._manager or slot_id != self._active_slot():
+            return
+        if not self._manager.is_running(slot_id):
+            return
+        if getattr(self._manager, "_active_task", None):
+            self._log(f"槽位{slot_id}: 任务完成后重新打开相机生效")
+            return
+
+        self._log(f"槽位{slot_id}: 正在按新分辨率重新打开相机")
+        self._stop_slot_preview(slot_id)
+        self._open_slot_preview(slot_id)
 
     def _log(self, msg: str):
         """
@@ -2910,6 +2981,15 @@ class ProductionPage(BasePage):
             if params:
                 # set_params() 会更新 SlotConfigPanel 内部的所有控件值
                 self._slot_config_panels[i].set_params(params)
+                try:
+                    rotation = int(params.get("preview_rotation", 0)) % 360
+                except (TypeError, ValueError):
+                    rotation = 0
+                self._slot_preview_rotations[i] = (
+                    rotation if rotation in (0, 90, 180, 270) else 0)
+                if self._slot_views and slot_id == self._active_slot_id:
+                    self._slot_views[0].set_rotation(
+                        self._slot_preview_rotations[i])
                 scan_region = params.get("scan_region")
                 if isinstance(scan_region, list) and len(scan_region) == 4:
                     region = [float(v) for v in scan_region]
@@ -2936,6 +3016,7 @@ class ProductionPage(BasePage):
             # get_params() 返回当前面板的所有参数字典
             params = self._slot_config_panels[i].get_params()
             params["scan_region"] = self._slot_scan_regions[i]
+            params["preview_rotation"] = self._slot_preview_rotations[i]
             self.config.set(f"slot_{slot_id}", params)
         self.config.save()  # 写入 JSON 文件
 

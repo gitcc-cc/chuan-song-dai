@@ -69,6 +69,8 @@ class MqttClient:
         self.topic_sta2 = 'ht/status/2'  # 产线检测结果：GUI → 主控
         self.topic_main_cmd = 'ht/cmd/0'      # 上位机 → 独立主控程序
         self.topic_main_status = 'ht/status/0'  # 独立主控 → 上位机订单状态
+        self.topic_robot_cmd = 'ht/cmd/3'      # 主控 → 机器人
+        self.topic_robot_status = 'ht/status/3'  # 机器人 → 主控
         self.topic_avail = 'ht/avail/+'  # 设备存活（通配符订阅；每设备一条 ht/avail/<id>）
         self._avail_prefix = 'ht/avail/'
 
@@ -217,6 +219,8 @@ class MqttClient:
             client.subscribe(self.topic_cmd)
             client.subscribe(self.topic_sta2, qos=1)
             client.subscribe(self.topic_main_status, qos=1)
+            client.subscribe(self.topic_robot_cmd)
+            client.subscribe(self.topic_robot_status, qos=1)
 
     def _on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
         """

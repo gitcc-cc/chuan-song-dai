@@ -41,6 +41,8 @@ class OrderStore:
                     for key, value in data.items()
                     if isinstance(value, dict)
                 }
+                for order in self.orders.values():
+                    order.pop("warehouse_name", None)
         except (OSError, ValueError):
             self.orders = {}
 
@@ -60,23 +62,23 @@ class OrderStore:
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         order = self.orders.setdefault(task_id, {
             "task_id": task_id,
-            "status": "待检测",
+            "status": "空闲",
             "color": "待检测",
             "size": "待检测",
             "codes": ["待检测"],
             "position": None,
             "angle": None,
             "warehouse": None,
-            "warehouse_name": None,
             "updated_at": now,
             "history": [],
         })
         for key in (
             "status", "color", "size", "position", "angle",
-            "warehouse", "warehouse_name",
+            "warehouse",
         ):
             if key in data and data[key] is not None:
                 order[key] = data[key]
+        order.pop("warehouse_name", None)
         if "codes" in data:
             codes = data.get("codes") or []
             order["codes"] = [str(item) for item in codes]
@@ -233,6 +235,8 @@ class OrderPage(QWidget):
         self.table.setRowCount(len(orders))
         selected_row = -1
         for row, order in enumerate(orders):
+            warehouse = str(order.get("warehouse") or "")
+            warehouse_text = "人工复检库" if warehouse == "G10" else warehouse
             position = order.get("position") or {}
             x = position.get("x")
             y = position.get("y")
@@ -250,7 +254,7 @@ class OrderPage(QWidget):
                 position_text,
                 angle_text,
                 "、".join(order.get("codes", []) or []),
-                order.get("warehouse_name") or order.get("warehouse") or "",
+                warehouse_text,
                 order.get("updated_at", ""),
             ]
             for col, value in enumerate(values):

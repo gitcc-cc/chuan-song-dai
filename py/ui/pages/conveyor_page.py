@@ -6,8 +6,8 @@
 1. MQTT 连接管理：连接/断开 broker，顶栏显示软件连接状态
 2. 传送带控制：停止 / 自动（传感器联动）两个按钮
 3. 转盘控制：正转 / 反转 / 停止 三个按钮 + 0-100% 速度
-4. 状态监控：三块布局——系统状态 / 传送带控制 / 转盘控制；
-   系统状态含 传送带、转盘、光纤传感器、网络连接（=传送带板↔broker，遗嘱机制）
+4. 状态监控：左侧按站号 0～3 显示主控、传送带、相机和机器人状态卡片；
+   每站显示在线状态和 CMD/STATUS 日志
 5. 状态获取：主控变化即发 push（QoS1+retain），GUI 收到即显示，无轮询
 6. 日志记录：显示通信日志，便于调试
 
@@ -489,7 +489,7 @@ class ConveyorPage(BasePage):
         return group
 
     def _create_status_panel(self):
-        """创建传送带、主控与相机三张状态卡片。"""
+        """按站号 0～3 创建主控、传送带、相机和机器人状态卡片。"""
         container = QWidget()
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -498,9 +498,19 @@ class ConveyorPage(BasePage):
         self.status_labels = {}
         self.main_status_labels = {}
         self.camera_status_labels = {}
+        self.robot_status_labels = {}
         self.log_views = {}
 
-        conveyor_card = self._create_status_card("传送带", "#576B95")
+        main_card = self._create_status_card("站0 · 主控", "#07C160")
+        main_layout = main_card.layout()
+        self._add_status_row(
+            main_layout, self.main_status_labels,
+            "连接状态", "断开", theme.RED, "#fff", 0)
+        self._add_log_box(main_layout, "指令", "ht/cmd/0")
+        self._add_log_box(main_layout, "状态", "ht/status/0")
+        layout.addWidget(main_card)
+
+        conveyor_card = self._create_status_card("站1 · 传送带", "#576B95")
         conveyor_layout = conveyor_card.layout()
         status_items = [
             ("传送带运行状态", "停止", "#909399", "#fff"),
@@ -515,16 +525,7 @@ class ConveyorPage(BasePage):
         self._add_log_box(conveyor_layout, "状态", "ht/status/1")
         layout.addWidget(conveyor_card)
 
-        main_card = self._create_status_card("主控", "#07C160")
-        main_layout = main_card.layout()
-        self._add_status_row(
-            main_layout, self.main_status_labels,
-            "连接状态", "断开", theme.RED, "#fff", 0)
-        self._add_log_box(main_layout, "指令", "ht/cmd/0")
-        self._add_log_box(main_layout, "状态", "ht/status/0")
-        layout.addWidget(main_card)
-
-        camera_card = self._create_status_card("相机", theme.AMBER)
+        camera_card = self._create_status_card("站2 · 相机", theme.AMBER)
         camera_layout = camera_card.layout()
         for slot_id in range(1, 5):
             self._add_status_row(
@@ -536,6 +537,15 @@ class ConveyorPage(BasePage):
         self._add_log_box(camera_layout, "指令", "ht/cmd/2")
         self._add_log_box(camera_layout, "状态", "ht/status/2")
         layout.addWidget(camera_card)
+
+        robot_card = self._create_status_card("站3 · 机器人", "#6750A4")
+        robot_layout = robot_card.layout()
+        self._add_status_row(
+            robot_layout, self.robot_status_labels,
+            "连接状态", "断开", theme.RED, "#fff", 0)
+        self._add_log_box(robot_layout, "指令", "ht/cmd/3")
+        self._add_log_box(robot_layout, "状态", "ht/status/3")
+        layout.addWidget(robot_card)
         layout.addStretch(1)
 
         self.camera_status_timer = QTimer(self)
@@ -1027,6 +1037,10 @@ class ConveyorPage(BasePage):
             self._refresh_main_status()
             self.signals.log_message.emit(f"独立主控存活: {state}")
             return
+        if device_id == "3":
+            self._refresh_robot_status()
+            self.signals.log_message.emit(f"机器人存活: {state}")
+            return
         if device_id != self.AVAIL_DEVICE:
             return
         self.signals.log_message.emit(f"传送带控制板存活: {state}")
@@ -1051,6 +1065,7 @@ class ConveyorPage(BasePage):
             lbl.setText("断开")
             lbl.setStyleSheet(self._pill(theme.RED))
         self._refresh_camera_status()
+        self._refresh_robot_status()
 
     def _refresh_main_status(self):
         """显示独立主控 ht/avail/0 的在线状态。"""
@@ -1059,6 +1074,16 @@ class ConveyorPage(BasePage):
             and self.client.get_avail("0") == "online"
         )
         label = self.main_status_labels["连接状态"]
+        label.setText("已连接" if online else "断开")
+        label.setStyleSheet(self._pill("#07C160" if online else theme.RED))
+
+    def _refresh_robot_status(self):
+        """显示机器人站 ht/avail/3 的在线状态。"""
+        online = (
+            self.client.is_connected()
+            and self.client.get_avail("3") == "online"
+        )
+        label = self.robot_status_labels["连接状态"]
         label.setText("已连接" if online else "断开")
         label.setStyleSheet(self._pill("#07C160" if online else theme.RED))
 

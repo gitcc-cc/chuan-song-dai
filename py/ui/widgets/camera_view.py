@@ -46,6 +46,8 @@ class CameraView(QLabel):
 
         # 当前帧数据（BGR格式的numpy数组）
         self._frame: Optional[np.ndarray] = None
+        # 预览显示旋转角：只影响显示层，不影响 Worker 原始帧和识别坐标。
+        self._rotation = 0
         # YOLO检测结果列表，每个元素包含bbox、conf、cls等信息
         self._detections: List[Dict[str, Any]] = []
         # 二维码解码结果列表，每个元素包含content、bbox、type等信息
@@ -187,11 +189,38 @@ class CameraView(QLabel):
         self._box_mode = "refined" if mode == "refined" else "yolo"
         self.update()
 
+    def set_rotation(self, degrees: int):
+        """设置预览顺时针旋转角，仅支持 0/90/180/270。"""
+        try:
+            degrees = int(degrees) % 360
+        except (TypeError, ValueError):
+            degrees = 0
+        if degrees not in (0, 90, 180, 270):
+            degrees = 0
+        if self._rotation == degrees:
+            return
+        self._rotation = degrees
+        self._pan = QPointF(0.0, 0.0)
+        self._refresh_display_frame()
+
+    def rotation(self) -> int:
+        return self._rotation
+
     def _refresh_display_frame(self):
         source_mode = "yolo" if self._display_mode == "original" else self._display_mode
         frame = self._source_frames.get(source_mode)
-        self._frame = frame
+        if frame is None:
+            self._frame = None
+        else:
+            self._frame = self._rotate_display_frame(frame)
         self.update()
+
+    def _rotate_display_frame(self, frame: np.ndarray) -> np.ndarray:
+        """生成仅供显示的顺时针旋转帧，原始 source frame 保持不变。"""
+        if self._rotation == 0:
+            return frame
+        turns = self._rotation // 90
+        return np.ascontiguousarray(np.rot90(frame, k=-turns))
 
     def set_binary_calibration_preview(self, store, enabled: bool):
         self._binary_preview_generation += 1
@@ -445,6 +474,70 @@ class CameraView(QLabel):
         self._position_binary_calib_panel()
         self._position_settings_panel()
 
+    def _original_frame_shape(self) -> tuple:
+        """返回原始未旋转帧的 (width, height)。"""
+        source = self._source_frames.get("yolo")
+        if source is not None and getattr(source, "ndim", 0) >= 2:
+            return int(source.shape[1]), int(source.shape[0])
+        if self._frame is None:
+            return 0, 0
+        display_h, display_w = self._frame.shape[:2]
+        if self._rotation in (90, 270):
+            return int(display_h), int(display_w)
+        return int(display_w), int(display_h)
+
+    def _display_frame_shape(self) -> tuple:
+        """返回当前显示帧的 (width, height)。"""
+        if self._frame is None:
+            return 0, 0
+        return int(self._frame.shape[1]), int(self._frame.shape[0])
+
+    def _map_point_to_display(self, x: float, y: float,
+                              source_w: int, source_h: int) -> tuple:
+        """原始帧坐标 → 当前旋转显示帧坐标。"""
+        x = float(x)
+        y = float(y)
+        if self._rotation == 90:
+            return float(source_h) - y, x
+        if self._rotation == 180:
+            return float(source_w) - x, float(source_h) - y
+        if self._rotation == 270:
+            return y, float(source_w) - x
+        return x, y
+
+    def _map_bbox_to_display(self, bbox, source_w: int, source_h: int):
+        """原始 AABB → 旋转后的显示 AABB。"""
+        x1, y1, x2, y2 = bbox
+        points = [
+            self._map_point_to_display(x1, y1, source_w, source_h),
+            self._map_point_to_display(x2, y1, source_w, source_h),
+            self._map_point_to_display(x2, y2, source_w, source_h),
+            self._map_point_to_display(x1, y2, source_w, source_h),
+        ]
+        xs = [p[0] for p in points]
+        ys = [p[1] for p in points]
+        return min(xs), min(ys), max(xs), max(ys)
+
+    def _map_points_to_display(self, points, source_w: int, source_h: int):
+        """原始点集 → 当前旋转显示帧点集。"""
+        return [
+            self._map_point_to_display(px, py, source_w, source_h)
+            for px, py in points
+        ]
+
+    def _map_point_to_original(self, x: float, y: float) -> Optional[tuple]:
+        """当前旋转显示帧坐标 → 原始帧坐标。"""
+        source_w, source_h = self._original_frame_shape()
+        if source_w <= 0 or source_h <= 0:
+            return None
+        if self._rotation == 90:
+            return float(y), float(source_h) - float(x)
+        if self._rotation == 180:
+            return float(source_w) - float(x), float(source_h) - float(y)
+        if self._rotation == 270:
+            return float(source_w) - float(y), float(x)
+        return float(x), float(y)
+
     def widget_to_frame(self, pos) -> Optional[tuple]:
         """
         widget 坐标 → 原始帧像素坐标。
@@ -462,11 +555,11 @@ class CameraView(QLabel):
         scale_y = rect.height() / h
         if scale_x <= 0 or scale_y <= 0:
             return None
-        fx = (pos.x() - rect.left()) / scale_x
-        fy = (pos.y() - rect.top()) / scale_y
-        if not (0 <= fx < w and 0 <= fy < h):
+        display_x = (pos.x() - rect.left()) / scale_x
+        display_y = (pos.y() - rect.top()) / scale_y
+        if not (0 <= display_x < w and 0 <= display_y < h):
             return None
-        return fx, fy
+        return self._map_point_to_original(display_x, display_y)
 
     def hit_test_detections(self, pos) -> int:
         """点选检测框：返回命中的检测索引，未命中 -1（帧坐标系命中测试）。"""
@@ -526,12 +619,15 @@ class CameraView(QLabel):
         self._draw_sample_rect_marker(painter, target_rect)
 
         # 5) 绘制YOLO检测框（整幅映射，rect 已含拖拽偏移）
+        source_w, source_h = self._original_frame_shape()
         if self._detections:
-            self._draw_detections(painter, target_rect, w, h, 0.0, 0.0)
+            self._draw_detections(
+                painter, target_rect, source_w, source_h, 0.0, 0.0)
 
         # 6) 绘制未匹配到YOLO框的独立二维码框（白色）
         if self._qr_results:
-            self._draw_qr_boxes(painter, target_rect, w, h, 0.0, 0.0)
+            self._draw_qr_boxes(
+                painter, target_rect, source_w, source_h, 0.0, 0.0)
 
         # 7) 检测区域：已设区域浅蓝常显；画框中显示橡皮筋
         self._draw_detect_region(painter, target_rect)
@@ -549,15 +645,17 @@ class CameraView(QLabel):
             return
         marker = self._sample_rect_marker
         if marker is not None:
-            frame_h, frame_w = self._frame.shape[:2]
-            sx = target_rect.width() / max(1, frame_w)
-            sy = target_rect.height() / max(1, frame_h)
-            x1, y1, x2, y2 = marker
+            source_w, source_h = self._original_frame_shape()
+            display_w, display_h = self._display_frame_shape()
+            sx = target_rect.width() / max(1, display_w)
+            sy = target_rect.height() / max(1, display_h)
+            x1, y1, x2, y2 = self._map_bbox_to_display(
+                marker, source_w, source_h)
             rect = QRectF(
-                target_rect.left() + float(min(x1, x2)) * sx,
-                target_rect.top() + float(min(y1, y2)) * sy,
-                abs(float(x2 - x1)) * sx,
-                abs(float(y2 - y1)) * sy,
+                target_rect.left() + float(x1) * sx,
+                target_rect.top() + float(y1) * sy,
+                float(x2 - x1) * sx,
+                float(y2 - y1) * sy,
             )
             painter.setPen(QPen(QColor("#ff2d95"), 2, Qt.PenStyle.DashLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -582,10 +680,12 @@ class CameraView(QLabel):
             return
         if len(self._mapped_scan_roi) != 4:
             return
-        frame_h, frame_w = self._frame.shape[:2]
-        sx = target_rect.width() / max(1, frame_w)
-        sy = target_rect.height() / max(1, frame_h)
-        x1, y1, x2, y2 = self._mapped_scan_roi
+        source_w, source_h = self._original_frame_shape()
+        display_w, display_h = self._display_frame_shape()
+        sx = target_rect.width() / max(1, display_w)
+        sy = target_rect.height() / max(1, display_h)
+        x1, y1, x2, y2 = self._map_bbox_to_display(
+            self._mapped_scan_roi, source_w, source_h)
         rect = QRectF(
             target_rect.left() + float(x1) * sx,
             target_rect.top() + float(y1) * sy,
@@ -611,10 +711,22 @@ class CameraView(QLabel):
         light_blue = QColor(102, 204, 255)  # 浅蓝 #66ccff
         if self._detect_region:
             r = self._detect_region
-            x1 = target_rect.left() + r[0] * target_rect.width()
-            y1 = target_rect.top() + r[1] * target_rect.height()
-            x2 = target_rect.left() + r[2] * target_rect.width()
-            y2 = target_rect.top() + r[3] * target_rect.height()
+            source_w, source_h = self._original_frame_shape()
+            display_w, display_h = self._display_frame_shape()
+            mapped = self._map_bbox_to_display(
+                (r[0] * source_w, r[1] * source_h,
+                 r[2] * source_w, r[3] * source_h),
+                source_w, source_h)
+            x1n, y1n, x2n, y2n = (
+                mapped[0] / max(1, display_w),
+                mapped[1] / max(1, display_h),
+                mapped[2] / max(1, display_w),
+                mapped[3] / max(1, display_h),
+            )
+            x1 = target_rect.left() + x1n * target_rect.width()
+            y1 = target_rect.top() + y1n * target_rect.height()
+            x2 = target_rect.left() + x2n * target_rect.width()
+            y2 = target_rect.top() + y2n * target_rect.height()
             pen = QPen(light_blue, 3)
             painter.setPen(pen)
             painter.drawRect(QRectF(x1, y1, x2 - x1, y2 - y1))
@@ -735,9 +847,10 @@ class CameraView(QLabel):
         orig_w, orig_h: 可见区域宽高（zoom=1 时=原始帧；zoom>1 时=裁剪窗口）
         pan_x, pan_y: 可见窗口在原始帧中的左上角（框坐标要减掉它）
         """
-        # 计算坐标缩放比例（从可见区域坐标到显示坐标）
-        scale_x = target_rect.width() / orig_w
-        scale_y = target_rect.height() / orig_h
+        display_w, display_h = self._display_frame_shape()
+        # 计算坐标缩放比例（从旋转后的显示帧坐标到 widget 坐标）
+        scale_x = target_rect.width() / max(1, display_w)
+        scale_y = target_rect.height() / max(1, display_h)
         # 计算坐标偏移量（画面在组件中的起始位置）
         offset_x = target_rect.left()
         offset_y = target_rect.top()
@@ -751,7 +864,8 @@ class CameraView(QLabel):
             if len(bbox) != 4:
                 disp.append(None)
                 continue
-            x1, y1, x2, y2 = bbox
+            x1, y1, x2, y2 = self._map_bbox_to_display(
+                bbox, orig_w, orig_h)
             rx1 = offset_x + (x1 - pan_x) * scale_x
             ry1 = offset_y + (y1 - pan_y) * scale_y
             rx2 = offset_x + (x2 - pan_x) * scale_x
@@ -759,8 +873,12 @@ class CameraView(QLabel):
             rot = det.get("box_rot")
             use_rot = self._box_mode == "refined" and rot and len(rot) == 4
             if use_rot:
-                xs = [offset_x + (px - pan_x) * scale_x for px, py in rot]
-                ys = [offset_y + (py - pan_y) * scale_y for px, py in rot]
+                rot_display = self._map_points_to_display(
+                    rot, orig_w, orig_h)
+                xs = [offset_x + (px - pan_x) * scale_x
+                      for px, py in rot_display]
+                ys = [offset_y + (py - pan_y) * scale_y
+                      for px, py in rot_display]
                 rect = QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
             else:
                 rect = QRectF(rx1, ry1, rx2 - rx1, ry2 - ry1)
@@ -792,8 +910,11 @@ class CameraView(QLabel):
             painter.setPen(self._box_pen)
 
             box_rot = det.get("box_rot")  # 旋转矩形4顶点 [[x,y]×4]（贴合斜放物体）
-            if use_rot:
+            use_rot_i = self._box_mode == "refined" and box_rot and len(box_rot) == 4
+            if use_rot_i:
                 # 精测框存在：画旋转矩形（贴合物体角度），顶点同样按显示比例映射
+                box_rot = self._map_points_to_display(
+                    box_rot, orig_w, orig_h)
                 poly = QPolygonF([QPointF(offset_x + (px - pan_x) * scale_x,
                                           offset_y + (py - pan_y) * scale_y)
                                   for px, py in box_rot])
@@ -842,9 +963,10 @@ class CameraView(QLabel):
         独立的扫码框，避免只显示 YOLO 框导致用户误以为扫码框不准。
         orig_w/h/pan 同 _draw_detections（可见区域坐标系）
         """
+        display_w, display_h = self._display_frame_shape()
         # 计算坐标缩放比例
-        scale_x = target_rect.width() / orig_w
-        scale_y = target_rect.height() / orig_h
+        scale_x = target_rect.width() / max(1, display_w)
+        scale_y = target_rect.height() / max(1, display_h)
         offset_x = target_rect.left()
         offset_y = target_rect.top()
 
@@ -856,7 +978,8 @@ class CameraView(QLabel):
             if len(bbox) != 4:
                 continue
             # 使用解码器返回的实际结果边界，不再人为外扩。
-            x1, y1, x2, y2 = bbox
+            x1, y1, x2, y2 = self._map_bbox_to_display(
+                bbox, orig_w, orig_h)
 
             # 将原始坐标映射到显示坐标
             rx1 = offset_x + (x1 - pan_x) * scale_x
@@ -873,6 +996,7 @@ class CameraView(QLabel):
             # 优先画解码器保存的真实四角；只有旧结果没有 quad 时退回矩形。
             quad = qr.get("quad")
             if isinstance(quad, list) and len(quad) == 4:
+                quad = self._map_points_to_display(quad, orig_w, orig_h)
                 points = [
                     QPointF(
                         offset_x + (float(px) - pan_x) * scale_x,
@@ -1049,18 +1173,20 @@ class CameraView(QLabel):
                 # 太小的框当误点，不提交
                 if rubber.width() >= 8 and rubber.height() >= 8 and \
                         self._frame is not None:
-                    # widget 坐标 → 归一化帧坐标（用当前显示矩形反算）
-                    rect = self._last_target_rect
-                    if rect is None or rect.width() <= 1:
-                        rect = self._compute_display_rect()
-                    h, w = self._frame.shape[:2]
-                    def _norm(pos):
-                        fx = (pos.x() - rect.left()) / rect.width() * w
-                        fy = (pos.y() - rect.top()) / rect.height() * h
-                        return (min(max(fx / w, 0.0), 1.0),
-                                min(max(fy / h, 0.0), 1.0))
-                    x1n, y1n = _norm(rubber.topLeft())
-                    x2n, y2n = _norm(rubber.bottomRight())
+                    # widget 坐标 → 原始帧归一化坐标（旋转显示也回到原坐标）
+                    start = self.widget_to_frame(rubber.topLeft())
+                    end = self.widget_to_frame(rubber.bottomRight())
+                    if start is None or end is None:
+                        self.update()
+                        return
+                    source_w, source_h = self._original_frame_shape()
+                    if source_w <= 0 or source_h <= 0:
+                        self.update()
+                        return
+                    x1n = min(max(start[0] / source_w, 0.0), 1.0)
+                    y1n = min(max(start[1] / source_h, 0.0), 1.0)
+                    x2n = min(max(end[0] / source_w, 0.0), 1.0)
+                    y2n = min(max(end[1] / source_h, 0.0), 1.0)
                     if x2n - x1n > 0.01 and y2n - y1n > 0.01:
                         self.region_drawn.emit(
                             [x1n, y1n, x2n, y2n])

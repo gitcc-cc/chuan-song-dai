@@ -13,8 +13,8 @@ import numpy as np
 from PyQt6.QtCore import Qt, QPointF, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QDoubleSpinBox, QFormLayout,
-    QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QAbstractItemView, QDialog, QDoubleSpinBox, QFormLayout,
+    QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
     QMessageBox, QPushButton, QScrollArea, QSplitter, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget
 )
@@ -166,54 +166,6 @@ class CalibrationView(CameraView):
         )
 
 
-class MaterialDialog(QDialog):
-    """新增/编辑物料规格。"""
-
-    def __init__(self, parent=None, name="", length=100.0,
-                 width=100.0, height=50.0):
-        super().__init__(parent)
-        self.setWindowTitle("物料规格")
-        self.setMinimumWidth(360)
-        self.name_edit = QLineEdit(name)
-        self.length_spin = self._dimension_spin(length)
-        self.width_spin = self._dimension_spin(width)
-        self.height_spin = self._dimension_spin(height)
-        form = QFormLayout(self)
-        form.addRow("规格名称", self.name_edit)
-        form.addRow("长度 (mm)", self.length_spin)
-        form.addRow("宽度 (mm)", self.width_spin)
-        form.addRow("高度 (mm)", self.height_spin)
-        buttons = QHBoxLayout()
-        cancel = QPushButton("取消")
-        cancel.clicked.connect(self.reject)
-        save = QPushButton("保存")
-        save.setObjectName("primaryBtn")
-        save.clicked.connect(self._validate_accept)
-        buttons.addStretch()
-        buttons.addWidget(cancel)
-        buttons.addWidget(save)
-        form.addRow(buttons)
-
-    @staticmethod
-    def _dimension_spin(value):
-        spin = QDoubleSpinBox()
-        spin.setRange(0.1, 100000.0)
-        spin.setDecimals(1)
-        spin.setSuffix(" mm")
-        spin.setValue(float(value))
-        return spin
-
-    def values(self):
-        return (self.name_edit.text().strip(), self.length_spin.value(),
-                self.width_spin.value(), self.height_spin.value())
-
-    def _validate_accept(self):
-        if not self.values()[0]:
-            QMessageBox.warning(self, "规格", "规格名称不能为空")
-            return
-        self.accept()
-
-
 class DualCameraCalibrationDialog(QDialog):
     """覆盖当前软件窗口的双相机标定弹窗。"""
 
@@ -239,9 +191,8 @@ class DualCameraCalibrationDialog(QDialog):
         self._resume_point_capture = False
         self._pending = {}
         self._test_points: List[Dict] = []
-        self._current_spec_id = None
         self._setup_ui()
-        self._reload_specs()
+        self._load_calibration()
 
     def _setup_ui(self):
         self.setWindowTitle("双相机标定")
@@ -302,24 +253,9 @@ class DualCameraCalibrationDialog(QDialog):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
 
-        spec_group = QGroupBox("物料规格")
-        spec_layout = QVBoxLayout(spec_group)
-        self.spec_combo = QComboBox()
-        self.spec_combo.currentIndexChanged.connect(self._on_spec_changed)
-        spec_layout.addWidget(self.spec_combo)
-        spec_buttons = QGridLayout()
-        for text, handler, col, row in (
-            ("添加", self._add_spec, 0, 0), ("编辑", self._edit_spec, 1, 0),
-            ("复制", self._copy_spec, 0, 1), ("删除", self._delete_spec, 1, 1),
-        ):
-            button = QPushButton(text)
-            button.clicked.connect(handler)
-            spec_buttons.addWidget(button, row, col)
-        spec_layout.addLayout(spec_buttons)
-        self.spec_status = QLabel("未标定")
-        self.spec_status.setWordWrap(True)
-        spec_layout.addWidget(self.spec_status)
-        layout.addWidget(spec_group)
+        source_label = QLabel("规格来源：颜色标定")
+        source_label.setObjectName("hint")
+        layout.addWidget(source_label)
 
         point_group = QGroupBox("对应标定点")
         point_layout = QVBoxLayout(point_group)
@@ -366,6 +302,9 @@ class DualCameraCalibrationDialog(QDialog):
         self.calc_result = QLabel("有效点 0 · 异常点 0 · RMS --")
         self.calc_result.setWordWrap(True)
         calc_layout.addRow(self.calc_result)
+        self.spec_status = QLabel("未标定")
+        self.spec_status.setWordWrap(True)
+        calc_layout.addRow("标定状态", self.spec_status)
         layout.addWidget(calc_group)
 
         test_group = QGroupBox("映射测试")
@@ -482,91 +421,20 @@ class DualCameraCalibrationDialog(QDialog):
         if frame is not None:
             self._frame_sizes[slot_id] = (int(frame.shape[1]), int(frame.shape[0]))
 
-    def _reload_specs(self):
-        self.spec_combo.blockSignals(True)
-        self.spec_combo.clear()
-        specs = self.store.list_specs()
-        for spec in specs:
-            self.spec_combo.addItem(
-                f"{spec.get('name', '')} · {spec.get('height_mm', 0):g}mm高",
-                spec.get("id"))
-        active_id = self.store.active_spec_id()
-        index = next((i for i, spec in enumerate(specs)
-                      if spec.get("id") == active_id), 0 if specs else -1)
-        if index >= 0:
-            self.spec_combo.setCurrentIndex(index)
-        self.spec_combo.blockSignals(False)
-        if specs:
-            self._load_spec(self.spec_combo.currentData())
-        else:
-            self._current_spec_id = None
-            self.spec_status.setText("请先添加物料规格")
-
-    def _on_spec_changed(self, index):
-        if index >= 0:
-            self._load_spec(self.spec_combo.currentData())
-
-    def _load_spec(self, spec_id):
-        spec = self.store.get_spec(spec_id) if spec_id else None
-        self._current_spec_id = spec_id if spec else None
-        self._working_points = list((spec or {}).get("points") or [])
-        self._point_validity = list((spec or {}).get("point_validity") or [])
+    def _load_calibration(self):
+        calibration = self.store.get_calibration()
+        self._working_points = list(calibration.get("points") or [])
+        self._point_validity = list(calibration.get("point_validity") or [])
         self._resume_point_capture = False
         self._pending = {}
         self._refresh_points()
-        status = (spec or {}).get("status", "uncalibrated")
-        error = (spec or {}).get("reprojection_error_px")
+        status = calibration.get("status", "uncalibrated")
+        error = calibration.get("reprojection_error_px")
         self.spec_status.setText(
             f"状态：{status}" + (f" · RMS {error:.2f}px" if error is not None else ""))
         self._clear_tests()
 
-    def _add_spec(self):
-        dialog = MaterialDialog(self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        name, length, width, height = dialog.values()
-        spec_id = self.store.add_spec(name, length, width, height)
-        if not spec_id:
-            QMessageBox.warning(self, "物料规格", "添加失败：名称重复或尺寸无效")
-            return
-        self.store.set_active_spec(spec_id)
-        self._reload_specs()
-
-    def _edit_spec(self):
-        spec = self.store.get_spec(self._current_spec_id)
-        if not spec:
-            return
-        dialog = MaterialDialog(
-            self, spec["name"], spec["length_mm"], spec["width_mm"], spec["height_mm"])
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        name, length, width, height = dialog.values()
-        if not self.store.update_spec(spec["id"], name, length, width, height):
-            QMessageBox.warning(self, "物料规格", "保存失败")
-        self._reload_specs()
-
-    def _copy_spec(self):
-        spec_id = self.store.copy_spec(self._current_spec_id)
-        if not spec_id:
-            return
-        self.store.set_active_spec(spec_id)
-        self._reload_specs()
-
-    def _delete_spec(self):
-        spec = self.store.get_spec(self._current_spec_id)
-        if not spec:
-            return
-        if QMessageBox.question(
-                self, "删除规格", f"确认删除“{spec['name']}”及其标定数据？"
-        ) != QMessageBox.StandardButton.Yes:
-            return
-        self.store.delete_spec(spec["id"])
-        self._reload_specs()
-
     def _on_point_clicked(self, side, x, y):
-        if self._current_spec_id is None:
-            self.status_label.setText("请先添加并选择物料规格")
-            return
         if self._test_mode_active():
             if side == "source":
                 self._add_test_point(x, y)
@@ -592,9 +460,7 @@ class DualCameraCalibrationDialog(QDialog):
 
     def _test_mode_active(self):
         return bool(not self._resume_point_capture
-                    and self._current_spec_id
-                    and self.store.get_spec(self._current_spec_id)
-                    and self.store.get_spec(self._current_spec_id).get("status") == "calibrated")
+                    and self.store.get_calibration().get("status") == "calibrated")
 
     def _save_points(self):
         self._point_validity = []
@@ -604,9 +470,7 @@ class DualCameraCalibrationDialog(QDialog):
         if not source_res or not target_res:
             self.status_label.setText("等待 C1/C2 实时画面后再保存标定点")
             return
-        if not self.store.set_points(
-                self._current_spec_id, self._working_points,
-                source_res, target_res):
+        if not self.store.set_points(self._working_points, source_res, target_res):
             self.status_label.setText("标定点保存失败")
             return
         self.spec_status.setText("状态：uncalibrated · 修改点后需重新计算")
@@ -661,20 +525,17 @@ class DualCameraCalibrationDialog(QDialog):
         self.status_label.setText("已重新采集，请覆盖完整共同视野")
 
     def _calculate(self):
-        if not self._current_spec_id:
-            return
         self._save_points()
         self.store.update_settings(
             ransac_threshold_px=self.ransac_spin.value(),
             max_reprojection_error_px=self.error_spin.value(),
         )
         result = self.store.calibrate(
-            self._current_spec_id,
             ransac_threshold_px=self.ransac_spin.value(),
             max_reprojection_error_px=self.error_spin.value())
         if result.get("ok"):
             self.status_label.setText("标定有效")
-            self.calibration_saved.emit(self._current_spec_id)
+            self.calibration_saved.emit("default")
         else:
             self.status_label.setText(result.get("message", "标定不合格"))
             QMessageBox.warning(
@@ -684,12 +545,11 @@ class DualCameraCalibrationDialog(QDialog):
             f"有效点 {result.get('inlier_count', 0)} · "
             f"异常点 {result.get('outlier_count', 0)} · "
             f"RMS {result.get('reprojection_error_px', 0):.2f}px")
-        self._load_spec(self._current_spec_id)
+        self._load_calibration()
 
     def _add_test_point(self, x, y):
         mapped = self.store.map_point(
-            self._current_spec_id, [x, y],
-            self._frame_sizes.get(1), self._frame_sizes.get(2))
+            [x, y], self._frame_sizes.get(1), self._frame_sizes.get(2))
         if mapped is None:
             self.status_label.setText("测试映射失败")
             return
@@ -705,8 +565,7 @@ class DualCameraCalibrationDialog(QDialog):
 
     def _add_reverse_test_point(self, x, y):
         mapped = self.store.map_point_reverse(
-            self._current_spec_id, [x, y],
-            self._frame_sizes.get(1), self._frame_sizes.get(2))
+            [x, y], self._frame_sizes.get(1), self._frame_sizes.get(2))
         if mapped is None:
             self.status_label.setText("反向测试映射失败")
             return
@@ -741,8 +600,7 @@ class DualCameraCalibrationDialog(QDialog):
     def _test_bbox(self):
         bbox = [spin.value() for spin in self.bbox_spins]
         result = self.store.map_bbox(
-            self._current_spec_id, bbox,
-            self._frame_sizes.get(1), self._frame_sizes.get(2),
+            bbox, self._frame_sizes.get(1), self._frame_sizes.get(2),
             self.padding_spin.value())
         if not result:
             self.status_label.setText("检测框映射失败")
@@ -784,7 +642,7 @@ class DualCameraCalibrationDialog(QDialog):
         QPushButton:hover { background: #3d4a5c; }
         QPushButton#primaryBtn { background: #2b6cb0; border-color: #3182ce; }
         QPushButton#exitBtn { background: #c53030; border-color: #e53e3e; font-weight: bold; }
-        QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox, QTableWidget {
+        QDoubleSpinBox, QTableWidget {
             background: #1a202c; color: #eee; border: 1px solid #4a5568;
             border-radius: 4px; selection-background-color: #3182ce;
         }
