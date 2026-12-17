@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "max_opening_mm": 45.0,
+  "contact_sensitivity": 70,
+  "grip_force_percent": 80
+}

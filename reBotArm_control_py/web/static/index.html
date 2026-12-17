@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>B601-RS · 机器人示教器</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">RS</div>
+      <div>
+        <strong>B601-RS 机器人示教器</strong>
+        <span id="backend-subtitle">仿真控制台 · URDF 实时状态</span>
+      </div>
+    </div>
+    <div class="top-status">
+      <label class="header-speed" title="全局运动速度">
+        <span>速度</span>
+        <input id="speed-percent" type="number" min="1" max="100" step="1" value="20">
+        <output id="speed-value">20%</output>
+      </label>
+      <label class="header-speed" title="全局单次步长；线性模式换算为毫米，角度模式换算为度">
+        <span>步长</span>
+        <input id="step-percent" type="number" min="1" max="100" step="1" value="20">
+        <output id="step-value">20%</output>
+      </label>
+      <span class="pill cyan" id="mode-pill">线性模式</span>
+      <span class="pill green" id="mqtt-pill">仿真离线</span>
+      <span class="pill green" id="estop-pill">控制状态：使能</span>
+      <button class="danger" id="estop-btn" title="急停并掉使能">急停</button>
+      <button class="secondary" id="reset-btn" title="只上使能，不回原点">复位</button>
+      <button class="primary" id="hardware-btn">连接机械臂</button>
+      <button class="secondary" id="shortcut-settings-btn">设置</button>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <aside class="sidebar">
+      <button class="nav-item active" data-page="control">首页</button>
+      <button class="nav-item" data-page="program">点位编程</button>
+      <section class="panel sidebar-log" id="sidebar-log">
+        <div class="panel-title">
+          <div><span class="eyebrow">EVENT LOG</span><h2>运行日志</h2></div>
+        </div>
+        <pre id="logs">正在连接仿真后端...</pre>
+      </section>
+    </aside>
+
+    <div class="page-stack">
+      <main class="workspace page active" id="page-control">
+        <section class="model-panel panel">
+          <div class="panel-head">
+            <div>
+              <span class="eyebrow">LIVE MODEL</span>
+              <h1>实时机械臂模型</h1>
+            </div>
+            <div class="mode-tabs" id="mode-tabs">
+              <button data-mode="linear" class="active">线性</button>
+              <button data-mode="orientation">姿态</button>
+              <button data-mode="manual_axis">手动轴</button>
+            </div>
+          </div>
+          <div class="model-wrap">
+            <iframe id="model-frame" title="URDF 实时模型" tabindex="-1"></iframe>
+            <div class="model-hud">
+              <div><span>模式</span><strong id="hud-mode">线性</strong></div>
+              <div><span>末端 X</span><strong id="hud-x">--</strong></div>
+              <div><span>末端 Y</span><strong id="hud-y">--</strong></div>
+              <div><span>末端 Z</span><strong id="hud-z">--</strong></div>
+            </div>
+          </div>
+          <div class="pose-strip">
+            <div><span>Roll</span><b id="pose-roll">--</b></div>
+            <div><span>Pitch</span><b id="pose-pitch">--</b></div>
+            <div><span>Yaw</span><b id="pose-yaw">--</b></div>
+            <div><span>夹爪</span><b id="pose-gripper">--</b></div>
+          </div>
+        </section>
+
+        <aside class="side">
+          <section class="panel compact">
+            <div class="panel-title"><span class="eyebrow">JOG CONTROL</span><h2>运动控制</h2><span class="muted">六轴位置为绝对角度</span></div>
+            <div class="joint-row" id="joint-row"></div>
+            <div class="joint-inputs" id="joint-inputs">
+              <label>J1 °<input id="joint-input-0" type="number" step="0.1"></label>
+              <label>J2 °<input id="joint-input-1" type="number" step="0.1"></label>
+              <label>J3 °<input id="joint-input-2" type="number" step="0.1"></label>
+              <label>J4 °<input id="joint-input-3" type="number" step="0.1"></label>
+              <label>J5 °<input id="joint-input-4" type="number" step="0.1"></label>
+              <label>J6 °<input id="joint-input-5" type="number" step="0.1"></label>
+            </div>
+            <button class="secondary joint-apply" id="apply-joints">应用 6 轴绝对位置</button>
+            <div class="pose-target-block">
+              <div class="subsection-title">
+                <strong>XYZ/RPY 绝对位置</strong>
+                <span>毫米 / 度 · 点到点</span>
+              </div>
+              <div class="joint-inputs" id="pose-target-inputs">
+                <label>X mm<input id="pose-input-x" type="number" step="0.1"></label>
+                <label>Y mm<input id="pose-input-y" type="number" step="0.1"></label>
+                <label>Z mm<input id="pose-input-z" type="number" step="0.1"></label>
+                <label>Roll °<input id="pose-input-roll" type="number" step="0.1"></label>
+                <label>Pitch °<input id="pose-input-pitch" type="number" step="0.1"></label>
+                <label>Yaw °<input id="pose-input-yaw" type="number" step="0.1"></label>
+              </div>
+              <button class="secondary joint-apply" id="apply-pose-position">应用 XYZ/RPY 点到点</button>
+            </div>
+            <div class="control-grid">
+              <button class="key wide" data-key="KeyW">W <small>上 / Pitch+</small></button>
+              <button class="key wide" data-key="KeyS">S <small>下 / Pitch-</small></button>
+              <button class="key wide" data-key="KeyA">A <small>前 / Roll+</small></button>
+              <button class="key wide" data-key="KeyD">D <small>后 / Roll-</small></button>
+              <button class="key wide" data-key="KeyQ">Q <small>左 / Yaw+</small></button>
+              <button class="key wide" data-key="KeyE">E <small>右 / Yaw-</small></button>
+            </div>
+            <div class="gripper-block">
+              <div class="subsection-title">
+                <strong>夹爪控制</strong>
+                <span>开度为两侧总开口</span>
+              </div>
+              <div class="gripper-row">
+                <span>开度</span>
+                <input id="gripper" type="range" min="0" max="100" step="0.1" value="0">
+                <output id="gripper-value">0.0 mm</output>
+                <button class="secondary" data-gripper-target="open">张开</button>
+                <button class="secondary" data-gripper-target="close">闭合</button>
+                <label class="gripper-speed"><span>速度</span>
+                  <input id="gripper-speed" type="number" min="1" max="100" step="1" value="50">
+                  <small>mm/s</small>
+                </label>
+              </div>
+            </div>
+          </section>
+        </aside>
+      </main>
+
+      <main class="program-page page" id="page-program">
+        <section class="panel program-panel">
+          <div class="panel-title">
+            <div><span class="eyebrow">POINT PROGRAM</span><h2>点位编程</h2></div>
+            <div class="program-actions">
+              <span class="pill" id="program-execution-status">程序状态：空闲</span>
+              <button class="primary" id="program-add">添加点位</button>
+              <button class="secondary" id="program-stop-teach">结束示教</button>
+              <button class="primary" id="program-run">执行</button>
+              <button class="danger" id="program-stop">停止</button>
+              <button class="danger subtle" id="program-clear">清空</button>
+              <button class="secondary" id="program-export">导出配置</button>
+              <button class="secondary" id="program-import">导入配置</button>
+              <input id="program-import-file" type="file" accept=".json,application/json" hidden>
+            </div>
+          </div>
+          <div class="program-toolbar">
+            <label>程序消息<select id="program-key"></select></label>
+            <label>MQTT 地址<input id="mqtt-host" value="127.0.0.1"></label>
+            <label>端口<input id="mqtt-port" type="number" min="1" max="65535" value="1883"></label>
+            <button class="secondary" id="mqtt-save">保存</button>
+            <button class="primary" id="mqtt-connect">连接</button>
+            <button class="danger" id="mqtt-disconnect">断开</button>
+            <span class="pill" id="mqtt-program-status">MQTT 未连接</span>
+          </div>
+          <div class="teach-status" id="teach-status">未进入快捷示教。点击“添加点位”后按 P 保存当前点。</div>
+          <div class="table-wrap program-table-wrap">
+            <table>
+              <thead><tr><th>顺序</th><th>点位</th><th>到达方式</th><th>夹爪动作</th><th>位置 / mm</th><th>排序 / 删除</th></tr></thead>
+              <tbody id="program-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="hardware-modal" hidden>
+    <section class="modal hardware-modal" role="dialog" aria-modal="true" aria-labelledby="hardware-title">
+      <div class="modal-head">
+        <div><span class="eyebrow">HARDWARE CONNECTION</span><h2 id="hardware-title">连接真实机械臂</h2></div>
+        <button class="secondary" id="close-hardware-modal">关闭</button>
+      </div>
+      <p class="muted">先打开 CAN 或串口，再连接机器人。点击“停止”只停止运动并保持使能；点击“复位”后，机械臂会按当前速度缓慢返回原点。</p>
+      <div class="hardware-form">
+        <label>通信端口
+          <select id="hardware-channel">
+            <option value="can0">can0</option>
+          </select>
+        </label>
+        <label id="hardware-bitrate-row">CAN 波特率
+          <select id="hardware-can-bitrate">
+            <option value="125000">125 kbps</option>
+            <option value="250000">250 kbps</option>
+            <option value="500000">500 kbps</option>
+            <option value="1000000" selected>1 Mbps</option>
+          </select>
+        </label>
+        <label>硬件配置
+          <input id="hardware-config" placeholder="config/rebotarm_rs.yaml" value="config/rebotarm_rs.yaml">
+        </label>
+        <label>夹爪角度上限
+          <input id="hardware-gripper-angle" type="number" min="1" step="1" value="345">
+        </label>
+      </div>
+      <div class="hardware-status" id="hardware-status">当前：仿真模式</div>
+      <div class="modal-actions">
+        <button class="secondary" id="port-open-btn">打开 CAN</button>
+        <button class="secondary" id="port-close-btn">关闭 CAN</button>
+        <button class="primary" id="robot-connect-btn">连接机器人</button>
+        <button class="danger" id="robot-disconnect-btn">断开机器人</button>
+      </div>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="limit-modal" hidden>
+    <section class="modal limit-modal" role="alertdialog" aria-modal="true" aria-labelledby="limit-title">
+      <div class="modal-head">
+        <div><span class="eyebrow" id="limit-kind">运动错误</span><h2 id="limit-title">无法运动</h2></div>
+      </div>
+      <p id="limit-message">当前目标无法执行，机械臂目标没有修改。</p>
+      <div class="warning-details" id="limit-details"></div>
+      <div class="modal-actions">
+        <button class="primary" id="close-limit-modal">知道了</button>
+      </div>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="shortcut-modal" hidden>
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="shortcut-title">
+      <div class="modal-head">
+        <div><span class="eyebrow">CONTROL SETTINGS</span><h2 id="shortcut-title">设置</h2></div>
+        <button class="secondary" id="close-shortcut-settings">关闭</button>
+      </div>
+      <div class="settings-section">
+        <div class="subsection-title">
+          <strong>运动设置</strong>
+          <span>防止关节速度瞬间突变</span>
+        </div>
+        <div class="setting-row">
+          <label for="motion-acceleration">六轴加速度</label>
+          <input id="motion-acceleration" type="number" min="50" max="1000" step="10" value="300">
+          <span>°/s²</span>
+          <button class="secondary" id="motion-acceleration-save">设置</button>
+        </div>
+        <p class="muted shortcut-tip">范围 50～1000 °/s²。数值越大起步越快；调整后立即生效并保存。</p>
+      </div>
+      <div class="settings-section">
+        <div class="subsection-title">
+          <strong>夹爪设置</strong>
+          <span>默认最大开度 100 mm</span>
+        </div>
+        <div class="setting-row">
+          <label for="gripper-max-opening">最大开度</label>
+          <input id="gripper-max-opening" type="number" min="0.1" step="0.1" value="100">
+          <span>mm</span>
+          <button class="secondary" id="gripper-max-save">设置</button>
+        </div>
+        <div class="setting-row">
+          <label for="gripper-contact-sensitivity">夹物自动停灵敏度</label>
+          <input id="gripper-contact-sensitivity" type="number" min="1" max="100" step="1" value="50">
+          <span>1～100</span>
+          <button class="secondary" id="gripper-sensitivity-save">设置</button>
+        </div>
+        <div class="setting-row">
+          <label for="gripper-force">夹紧力度</label>
+          <input id="gripper-force" type="number" min="1" max="100" step="1" value="35">
+          <span>软 1～100 硬</span>
+          <button class="secondary" id="gripper-force-save">设置</button>
+        </div>
+        <p class="muted shortcut-tip">夹紧力度越低，夹爪越软、夹紧扭矩越小。灵敏度越高，越容易因较小阻力自动停止。</p>
+      </div>
+      <div class="settings-section">
+        <div class="subsection-title">
+          <strong>快捷键</strong>
+          <span>仅影响当前浏览器</span>
+        </div>
+      <p class="muted">点击“录制”后按下新的按键。设置只影响当前浏览器，不会改变后端命令协议。</p>
+      <div id="modal-bindings"></div>
+      </div>
+      <div class="modal-actions">
+        <button class="secondary" id="restore-bindings">恢复默认</button>
+        <button class="primary" id="save-shortcut-settings">完成</button>
+      </div>
+    </section>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
