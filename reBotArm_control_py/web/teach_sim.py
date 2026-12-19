@@ -25,6 +25,7 @@ from web.gripper_settings import (
     DEFAULT_MAX_ANGLE_DEG,
     GripperSettingsStore,
 )
+from web.mit_gain_settings import MitGainSettingsStore
 from web.motion_planning import (
     MotionPlanError,
     joint_limit_details,
@@ -54,6 +55,7 @@ class TeachSimulator:
         points_path: Path | None = None,
         gripper_settings: GripperSettingsStore | None = None,
         motion_settings: MotionSettingsStore | None = None,
+        mit_gain_settings: MitGainSettingsStore | None = None,
     ):
         self.model = load_robot_model()
         self.data = self.model.createData()
@@ -67,6 +69,9 @@ class TeachSimulator:
         self.gripper_speed_mm_s = DEFAULT_GRIPPER_SPEED_MM_S
         self.gripper_settings = gripper_settings or GripperSettingsStore()
         self.motion_settings = motion_settings or MotionSettingsStore()
+        self.mit_gain_settings = (
+            mit_gain_settings or MitGainSettingsStore()
+        )
         self._apply_motion_settings()
         self.estop = False
         self.busy = False
@@ -181,6 +186,20 @@ class TeachSimulator:
                 "selected_joint": self.selected_joint,
                 "joint_limits_deg": [list(v) for v in HARDWARE_LIMITS_DEG],
                 "joints_deg": self._hardware_joints_deg(),
+                "q_target_deg": self._hardware_joints_deg(),
+                "q_actual_deg": self._hardware_joints_deg(),
+                "velocity_target_deg_s": [0.0] * 6,
+                "velocity_actual_deg_s": [0.0] * 6,
+                "velocity_error_deg_s": [0.0] * 6,
+                "torque_target_nm": [0.0] * 6,
+                "torque_actual_nm": [0.0] * 6,
+                "torque_feedforward_nm": [0.0] * 6,
+                "torque_target_error_nm": [0.0] * 6,
+                "torque_feedforward_error_nm": [0.0] * 6,
+                "mit_gains": {
+                    **self.mit_gain_settings.snapshot(),
+                    "mode": "mit",
+                },
                 "joint_required_velocity_deg_s": [0.0] * 6,
                 "joint_command_velocity_deg_s": [0.0] * 6,
                 "joint_actual_velocity_deg_s": [0.0] * 6,
@@ -228,6 +247,34 @@ class TeachSimulator:
             self.step_percent = normalize_speed_percent(value)
             self._apply_motion_settings()
             return True
+
+    def set_joint_mit_gain(self, index: int, kp: float, kd: float) -> bool:
+        try:
+            settings = self.mit_gain_settings.set_joint(index, kp, kd)
+        except ValueError as exc:
+            self.message = str(exc)
+            return False
+        joint_index = int(index)
+        gain = settings["applied"]
+        self.message = (
+            f"J{joint_index + 1} MIT 增益已应用："
+            f"KP {gain['kp'][joint_index]:.2f}，"
+            f"KD {gain['kd'][joint_index]:.2f}"
+        )
+        self._log(self.message)
+        return True
+
+    def restore_joint_mit_gain(self, index: int) -> bool:
+        joint_index = int(index)
+        if not 0 <= joint_index < 6:
+            self.message = "关节编号必须是 J1～J6"
+            return False
+        defaults = self.mit_gain_settings.snapshot()["default"]
+        return self.set_joint_mit_gain(
+            joint_index,
+            defaults["kp"][joint_index],
+            defaults["kd"][joint_index],
+        )
 
     def set_motion_acceleration(self, value: float) -> bool:
         try:
@@ -1115,6 +1162,19 @@ class TeachSimulator:
 
 class RobotWebApp:
     def __init__(self, simulator: TeachSimulator, visualizer):
+        motion_settings = getattr(simulator, "motion_settings", None)
+        if not isinstance(motion_settings, MotionSettingsStore):
+            motion_settings = MotionSettingsStore()
+        self.motion_settings = motion_settings
+        simulator.motion_settings = motion_settings
+        mit_gain_settings = getattr(simulator, "mit_gain_settings", None)
+        if not isinstance(mit_gain_settings, MitGainSettingsStore):
+            mit_gain_settings = MitGainSettingsStore()
+        self.mit_gain_settings = mit_gain_settings
+        simulator.mit_gain_settings = mit_gain_settings
+        apply_motion_settings = getattr(simulator, "_apply_motion_settings", None)
+        if callable(apply_motion_settings):
+            apply_motion_settings()
         self.simulator = simulator
         self.home_simulator = simulator
         self.program_store = None

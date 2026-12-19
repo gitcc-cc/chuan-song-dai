@@ -51,11 +51,25 @@ let lastLimitWarning = "";
 let activePage = "control";
 let selectedProgram = "g1";
 let lastProgramRender = "";
+let refreshGeneration = 0;
+let refreshPending = false;
 let refreshInFlight = false;
 const pressedControlCodes = new Set();
 let activeJogToken = null;
 let jogCommandChain = Promise.resolve();
 let utilityCommandChain = Promise.resolve();
+const TRACKING_WINDOW_MS = 30_000;
+const trackingHistory = [];
+const enabledTrackingSeries = new Set([
+  "position_target",
+  "position_actual",
+]);
+let trackingPaused = false;
+let trackingHover = null;
+let trackingChartLayout = null;
+let trackingBackendKey = "";
+const mitGainDrafts = {};
+let mitGainNotice = "";
 let jointInputsDirty = false;
 let poseInputsDirty = false;
 let motionAccelerationDirty = false;
@@ -196,20 +210,544 @@ function setMode(mode) {
   };
   $("mode-pill").textContent = labels[mode] || "网页模式";
   $("hud-mode").textContent = labels[mode] || "网页";
+  const stepInput = $("step-percent");
+  if (stepInput) {
+    $("step-value").textContent = motionStepDisplay(stepInput.value);
+  }
 }
 
-function renderJoints(state) {
-  const row = $("joint-row");
-  const required = state.joint_required_velocity_deg_s || [];
-  const actual = state.joint_actual_velocity_deg_s || [];
-  row.innerHTML = (state.joints_deg || []).map((value, index) => `
-    <div class="joint-state" title="J${index + 1} 速度单位：度/秒">
-      <span>J${index + 1}</span>
-      <b>${Number(value || 0).toFixed(1)}°</b>
-      <small>需 ${Number(required[index] || 0).toFixed(1)}°/s</small>
-      <small>实 ${Number(actual[index] || 0).toFixed(1)}°/s</small>
-    </div>
-  `).join("");
+function renderTracking(state) {
+  const backendKey = `${state.backend || ""}:${state.channel || ""}`;
+  if (backendKey !== trackingBackendKey) {
+    trackingBackendKey = backendKey;
+    trackingHistory.length = 0;
+    trackingHover = null;
+  }
+  if (trackingPaused) return;
+
+  const targetValues = state.q_target_deg || [];
+  const actualValues = state.q_actual_deg || state.joints_deg || [];
+  const target = Array.from({length: 6}, (_, index) => Number(targetValues[index]));
+  const actual = Array.from({length: 6}, (_, index) => Number(actualValues[index]));
+  if (target.every(Number.isFinite) && actual.every(Number.isFinite)) {
+    const velocityTarget = metricValues(state.velocity_target_deg_s);
+    const velocityActual = metricValues(state.velocity_actual_deg_s);
+    const torqueTarget = metricValues(state.torque_target_nm);
+    const torqueActual = metricValues(state.torque_actual_nm);
+    const torqueFeedforward = metricValues(state.torque_feedforward_nm);
+    trackingHistory.push({
+      time: Date.now(),
+      target,
+      actual,
+      positionError: target.map((value, index) => value - actual[index]),
+      velocityTarget,
+      velocityActual,
+      velocityError: velocityTarget.map(
+        (value, index) => value - velocityActual[index]
+      ),
+      torqueTarget,
+      torqueActual,
+      torqueFeedforward,
+      torqueTargetError: torqueTarget.map(
+        (value, index) => value - torqueActual[index]
+      ),
+      torqueFeedforwardError: torqueFeedforward.map(
+        (value, index) => value - torqueActual[index]
+      ),
+    });
+  }
+  const cutoff = Date.now() - TRACKING_WINDOW_MS;
+  while (trackingHistory.length && trackingHistory[0].time < cutoff) {
+    trackingHistory.shift();
+  }
+  if (activePage === "tracking") {
+    drawTrackingChart();
+  }
+}
+
+function metricValues(source) {
+  return Array.from({length: 6}, (_, index) => Number(source?.[index] || 0));
+}
+
+function selectedMitGainIndex() {
+  return Math.max(0, Math.min(5, Number($("mit-gain-joint")?.value || 0)));
+}
+
+function renderMitGainSettings(state) {
+  const jointIndex = selectedMitGainIndex();
+  const gains = state.mit_gains || {};
+  const applied = gains.applied || {};
+  const defaults = gains.default || {};
+  const appliedKp = Number(applied.kp?.[jointIndex]);
+  const appliedKd = Number(applied.kd?.[jointIndex]);
+  const defaultKp = Number(defaults.kp?.[jointIndex]);
+  const defaultKd = Number(defaults.kd?.[jointIndex]);
+  const draft = mitGainDrafts[jointIndex];
+  const kpInput = $("mit-gain-kp");
+  const kdInput = $("mit-gain-kd");
+  if (!kpInput || !kdInput) return;
+  if (draft) {
+    if (document.activeElement !== kpInput) kpInput.value = String(draft.kp);
+    if (document.activeElement !== kdInput) kdInput.value = String(draft.kd);
+    $("mit-gain-status").textContent = mitGainNotice || "默认值待应用";
+  } else {
+    if (document.activeElement !== kpInput && Number.isFinite(appliedKp)) {
+      kpInput.value = appliedKp.toFixed(2);
+    }
+    if (document.activeElement !== kdInput && Number.isFinite(appliedKd)) {
+      kdInput.value = appliedKd.toFixed(2);
+    }
+    $("mit-gain-status").textContent =
+      mitGainNotice
+      || `默认 ${formatMitGain(defaultKp)} / ${formatMitGain(defaultKd)}`;
+  }
+  kpInput.title = `YAML 默认 KP：${formatMitGain(defaultKp)}`;
+  kdInput.title = `YAML 默认 KD：${formatMitGain(defaultKd)}`;
+}
+
+function formatMitGain(value) {
+  return Number.isFinite(value) ? value.toFixed(2) : "--";
+}
+
+function motionSpeedDisplay(percent) {
+  const normalized = Math.max(1, Math.min(100, Number(percent) || 1));
+  const degreesPerSecond = 30 * normalized / 100;
+  return `${Math.round(normalized)}% · ${degreesPerSecond.toFixed(1)}°/s`;
+}
+
+function motionStepDisplay(percent) {
+  const normalized = Math.max(1, Math.min(100, Number(percent) || 1));
+  const scale = normalized / 100;
+  if (activeMode === "linear") {
+    const millimeters = (0.5 + 49.5 * scale).toFixed(1);
+    return `${Math.round(normalized)}% · ${millimeters} mm`;
+  }
+  if (activeMode === "orientation") {
+    const degrees = (0.1 + 14.9 * scale).toFixed(1);
+    return `${Math.round(normalized)}% · ${degrees}°`;
+  }
+  const jointDegrees = (0.1 + 1.49 * scale).toFixed(1);
+  return `${Math.round(normalized)}% · ${jointDegrees}°`;
+}
+
+function updateMitGainDraft() {
+  const jointIndex = selectedMitGainIndex();
+  mitGainDrafts[jointIndex] = {
+    kp: $("mit-gain-kp").value,
+    kd: $("mit-gain-kd").value,
+  };
+  mitGainNotice = "未应用修改";
+  $("mit-gain-status").textContent = mitGainNotice;
+}
+
+function drawTrackingTooltip(context, width, height) {
+  if (!trackingHover?.sample || !trackingChartLayout) return;
+  const {sample, jointIndex, x: mouseX, y: mouseY} = trackingHover;
+  const latestTime = trackingHistory.length
+    ? trackingHistory[trackingHistory.length - 1].time
+    : sample.time;
+  const relativeTime = (sample.time - latestTime) / 1000;
+  const tooltipWidth = 310;
+  const tooltipHeight = 92;
+  const x = Math.max(
+    8,
+    Math.min(mouseX + 14, width - tooltipWidth - 8),
+  );
+  const y = Math.max(
+    8,
+    Math.min(mouseY + 14, height - tooltipHeight - 8),
+  );
+  const lines = [
+    `J${jointIndex + 1}  ${relativeTime >= 0 ? "+" : ""}${relativeTime.toFixed(2)} s`,
+    `位置  目标 ${sample.target[jointIndex].toFixed(2)}  实际 ${sample.actual[jointIndex].toFixed(2)}  误差 ${sample.positionError[jointIndex].toFixed(2)}`,
+    `速度  目标 ${sample.velocityTarget[jointIndex].toFixed(2)}  实际 ${sample.velocityActual[jointIndex].toFixed(2)}  误差 ${sample.velocityError[jointIndex].toFixed(2)}`,
+    `扭矩  目标 ${sample.torqueTarget[jointIndex].toFixed(2)}  实际 ${sample.torqueActual[jointIndex].toFixed(2)}  误差 ${sample.torqueTargetError[jointIndex].toFixed(2)}`,
+    `前馈  ${sample.torqueFeedforward[jointIndex].toFixed(2)}`,
+  ];
+  context.fillStyle = "rgba(7, 16, 27, .96)";
+  context.fillRect(x, y, tooltipWidth, tooltipHeight);
+  context.strokeStyle = "#35d0e8";
+  context.lineWidth = 1;
+  context.strokeRect(x, y, tooltipWidth, tooltipHeight);
+  context.font = "11px ui-monospace, monospace";
+  context.textAlign = "left";
+  context.textBaseline = "middle";
+  lines.forEach((line, index) => {
+    context.fillStyle = index === 0 ? "#35d0e8" : "#e6f0fa";
+    context.fillText(line, x + 10, y + 13 + index * 17);
+  });
+}
+
+function exportTrackingCsv() {
+  if (!trackingHistory.length) {
+    showMotionWarning({
+      title: "没有曲线数据",
+      message: "当前没有可导出的跟踪数据。",
+    });
+    return;
+  }
+  const csvCell = (value) => {
+    const text = String(value ?? "");
+    return /[",\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+  };
+  const localIso = (time) => {
+    const date = new Date(time);
+    return new Date(
+      date.getTime() - date.getTimezoneOffset() * 60_000
+    ).toISOString().slice(0, -1);
+  };
+  const headers = [
+    "时间戳",
+    "相对时间_s",
+    "轴",
+    "位置目标_deg",
+    "位置实际_deg",
+    "位置误差_deg",
+    "速度目标_deg_s",
+    "速度实际_deg_s",
+    "速度误差_deg_s",
+    "扭矩目标_Nm",
+    "扭矩实际_Nm",
+    "扭矩前馈_Nm",
+    "目标扭矩误差_Nm",
+    "前馈扭矩误差_Nm",
+  ];
+  const firstTime = trackingHistory[0].time;
+  const rows = [headers.map(csvCell).join(",")];
+  for (const sample of trackingHistory) {
+    for (let jointIndex = 0; jointIndex < 6; jointIndex += 1) {
+      rows.push([
+        localIso(sample.time),
+        ((sample.time - firstTime) / 1000).toFixed(3),
+        `J${jointIndex + 1}`,
+        sample.target[jointIndex].toFixed(6),
+        sample.actual[jointIndex].toFixed(6),
+        sample.positionError[jointIndex].toFixed(6),
+        sample.velocityTarget[jointIndex].toFixed(6),
+        sample.velocityActual[jointIndex].toFixed(6),
+        sample.velocityError[jointIndex].toFixed(6),
+        sample.torqueTarget[jointIndex].toFixed(6),
+        sample.torqueActual[jointIndex].toFixed(6),
+        sample.torqueFeedforward[jointIndex].toFixed(6),
+        sample.torqueTargetError[jointIndex].toFixed(6),
+        sample.torqueFeedforwardError[jointIndex].toFixed(6),
+      ].map(csvCell).join(","));
+    }
+  }
+  const blob = new Blob(
+    [`\uFEFF${rows.join("\n")}\n`],
+    {type: "text/csv;charset=utf-8"},
+  );
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `robot_tracking_${localIso(Date.now()).replaceAll(":", "-")}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+function drawTrackingChart() {
+  const canvas = $("tracking-canvas");
+  if (!canvas || activePage !== "tracking") return;
+  const rect = canvas.getBoundingClientRect();
+  const width = Math.max(320, Math.round(rect.width));
+  const height = Math.max(420, Math.round(rect.height));
+  const pixelRatio = Math.max(1, window.devicePixelRatio || 1);
+  if (canvas.width !== Math.round(width * pixelRatio) ||
+      canvas.height !== Math.round(height * pixelRatio)) {
+    canvas.width = Math.round(width * pixelRatio);
+    canvas.height = Math.round(height * pixelRatio);
+  }
+  const context = canvas.getContext("2d");
+  context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+  context.clearRect(0, 0, width, height);
+  context.fillStyle = "#091522";
+  context.fillRect(0, 0, width, height);
+
+  const margin = {left: 285, right: 12, top: 30, bottom: 30};
+  const curveLeft = margin.left + 34;
+  const plotWidth = width - curveLeft - margin.right;
+  const plotHeight = height - margin.top - margin.bottom;
+  const rowHeight = plotHeight / 6;
+  const now = trackingHistory.length
+    ? trackingHistory[trackingHistory.length - 1].time
+    : Date.now();
+  const startTime = now - TRACKING_WINDOW_MS;
+  trackingChartLayout = {
+    margin,
+    curveLeft,
+    plotWidth,
+    rowHeight,
+    startTime,
+    windowMs: TRACKING_WINDOW_MS,
+  };
+
+  const headers = [
+    {label: "位置 °", center: 75},
+    {label: "速度 °/s", center: 135},
+    {label: "扭矩 N·m", center: 195},
+    {label: "前馈扭矩", center: 255},
+  ];
+  context.font = "11px sans-serif";
+  context.textAlign = "center";
+  context.textBaseline = "middle";
+  headers.forEach((header) => {
+    context.fillStyle = "#35d0e8";
+    context.fillText(header.label, header.center, 14);
+  });
+  context.textAlign = "left";
+
+  context.font = "11px ui-monospace, monospace";
+  context.textBaseline = "middle";
+  context.fillStyle = "#8197ad";
+  context.fillText("-30 s", curveLeft, height - 13);
+  context.fillText("-15 s", curveLeft + plotWidth / 2 - 18, height - 13);
+  context.fillText("现在", curveLeft + plotWidth - 24, height - 13);
+
+  if (!trackingHistory.length) {
+    context.fillStyle = "#8197ad";
+    context.font = "13px sans-serif";
+    context.textAlign = "center";
+    context.fillText("等待 J1～J6 目标角度和实际角度数据", width / 2, height / 2);
+    context.textAlign = "left";
+    return;
+  }
+
+  const series = [
+    {
+      id: "position_target", group: "position", field: "target",
+      label: "位置目标", color: "#35d0e8", dash: [],
+    },
+    {
+      id: "position_actual", group: "position", field: "actual",
+      label: "位置实际", color: "#f4b64c", dash: [5, 4],
+    },
+    {
+      id: "position_error", group: "position", field: "positionError",
+      label: "位置误差", color: "#ff5c68", dash: [2, 3],
+    },
+    {
+      id: "velocity_target", group: "velocity", field: "velocityTarget",
+      label: "速度目标", color: "#7c83ff", dash: [],
+    },
+    {
+      id: "velocity_actual", group: "velocity", field: "velocityActual",
+      label: "速度实际", color: "#35d39a", dash: [5, 4],
+    },
+    {
+      id: "velocity_error", group: "velocity", field: "velocityError",
+      label: "速度误差", color: "#ff8c69", dash: [2, 3],
+    },
+    {
+      id: "torque_target", group: "torque", field: "torqueTarget",
+      label: "扭矩目标", color: "#d67cff", dash: [],
+    },
+    {
+      id: "torque_actual", group: "torque", field: "torqueActual",
+      label: "扭矩实际", color: "#ff5c68", dash: [5, 4],
+    },
+    {
+      id: "torque_feedforward", group: "torque", field: "torqueFeedforward",
+      label: "扭矩前馈", color: "#35d39a", dash: [4, 3],
+    },
+    {
+      id: "torque_target_error", group: "torque", field: "torqueTargetError",
+      label: "目标扭矩误差", color: "#f4b64c", dash: [2, 3],
+    },
+    {
+      id: "torque_feedforward_error", group: "torque",
+      field: "torqueFeedforwardError", label: "前馈扭矩误差",
+      color: "#8197ad", dash: [1, 3],
+    },
+  ];
+  const visibleSeries = series.filter(
+    (item) => enabledTrackingSeries.has(item.id)
+  );
+
+  for (let jointIndex = 0; jointIndex < 6; jointIndex += 1) {
+    const rowTop = margin.top + jointIndex * rowHeight;
+    const rowBottom = rowTop + rowHeight - 7;
+    const xForTime = (time) =>
+      curveLeft + ((time - startTime) / TRACKING_WINDOW_MS) * plotWidth;
+
+    if (jointIndex % 2 === 0) {
+      context.fillStyle = "#0b1928";
+      context.fillRect(curveLeft, rowTop, plotWidth, rowHeight - 7);
+    }
+
+    const latest = trackingHistory[trackingHistory.length - 1];
+    const targetValue = latest.target[jointIndex];
+    const actualValue = latest.actual[jointIndex];
+    const error = targetValue - actualValue;
+    context.fillStyle = "#e6f0fa";
+    context.font = "12px ui-monospace, monospace";
+    context.textAlign = "left";
+    context.fillText(`J${jointIndex + 1}`, 13, rowTop + 14);
+    context.fillStyle = "#35d0e8";
+    context.fillText("目标", 13, rowTop + 31);
+    context.fillText(`${targetValue.toFixed(2)}°`, 45, rowTop + 31);
+    context.fillStyle = "#f4b64c";
+    context.fillText("实际", 13, rowTop + 48);
+    context.fillText(`${actualValue.toFixed(2)}°`, 45, rowTop + 48);
+    context.fillStyle = Math.abs(error) >= 8 ? "#ff5c68" : "#8197ad";
+    context.fillText("误差", 13, rowTop + 65);
+    context.fillText(
+      `${error >= 0 ? "+" : ""}${error.toFixed(2)}°`,
+      45,
+      rowTop + 65,
+    );
+    const speedTarget = latest.velocityTarget[jointIndex];
+    const speedActual = latest.velocityActual[jointIndex];
+    const speedError = latest.velocityError[jointIndex];
+    const torqueTarget = latest.torqueTarget[jointIndex];
+    const torqueActual = latest.torqueActual[jointIndex];
+    const torqueError = latest.torqueTargetError[jointIndex];
+    const torqueFeedforward = latest.torqueFeedforward[jointIndex];
+    context.font = "12px ui-monospace, monospace";
+    const drawTelemetryNumbers = (
+      x,
+      target,
+      actual,
+      telemetryError,
+      warningThreshold = 8,
+    ) => {
+      context.fillStyle = "#35d0e8";
+      context.fillText(target.toFixed(2), x, rowTop + 31);
+      context.fillStyle = "#f4b64c";
+      context.fillText(actual.toFixed(2), x, rowTop + 48);
+      context.fillStyle = Math.abs(telemetryError) >= warningThreshold
+        ? "#ff5c68"
+        : "#8197ad";
+      context.fillText(
+        `${telemetryError >= 0 ? "+" : ""}${telemetryError.toFixed(2)}`,
+        x,
+        rowTop + 65,
+      );
+    };
+    drawTelemetryNumbers(105, speedTarget, speedActual, speedError);
+    drawTelemetryNumbers(
+      165,
+      torqueTarget,
+      torqueActual,
+      torqueError,
+      2,
+    );
+    context.fillStyle = "#35d39a";
+    context.textAlign = "left";
+    context.fillText(torqueFeedforward.toFixed(2), 225, rowTop + 48);
+    const groupRanges = {};
+    for (const item of visibleSeries) {
+      const values = trackingHistory.map(
+        (sample) => sample[item.field][jointIndex]
+      );
+      if (!groupRanges[item.group]) {
+        groupRanges[item.group] = {
+          minimum: Math.min(...values),
+          maximum: Math.max(...values),
+        };
+      } else {
+        groupRanges[item.group].minimum = Math.min(
+          groupRanges[item.group].minimum,
+          ...values,
+        );
+        groupRanges[item.group].maximum = Math.max(
+          groupRanges[item.group].maximum,
+          ...values,
+        );
+      }
+    }
+    for (const rangeValue of Object.values(groupRanges)) {
+      const padding = Math.max(
+        0.5,
+        (rangeValue.maximum - rangeValue.minimum) * 0.12,
+      );
+      rangeValue.minimum -= padding;
+      rangeValue.maximum += padding;
+      rangeValue.range = Math.max(
+        0.001,
+        rangeValue.maximum - rangeValue.minimum,
+      );
+    }
+    const yForSeries = (sample, item) => {
+      const range = groupRanges[item.group];
+      return rowBottom
+        - ((sample[item.field][jointIndex] - range.minimum) / range.range)
+        * (rowBottom - rowTop);
+    };
+
+    const visibleGroups = [...new Set(visibleSeries.map((item) => item.group))];
+    const groupLabels = {
+      position: ["°", "#35d0e8"],
+      velocity: ["°/s", "#7c83ff"],
+      torque: ["N·m", "#d67cff"],
+    };
+    context.fillStyle = "#8197ad";
+    context.font = "9px ui-monospace, monospace";
+    context.textAlign = "right";
+    if (visibleGroups.length === 1) {
+      const range = groupRanges[visibleGroups[0]];
+      const unit = groupLabels[visibleGroups[0]][0];
+      context.fillText(
+        `${range.maximum.toFixed(1)}${unit}`,
+        curveLeft - 6,
+        rowTop + 9,
+      );
+      context.fillText(
+        `${range.minimum.toFixed(1)}${unit}`,
+        curveLeft - 6,
+        rowBottom - 3,
+      );
+    } else {
+      visibleGroups.forEach((group, groupIndex) => {
+        context.fillStyle = groupLabels[group][1];
+        context.fillText(
+          groupLabels[group][0],
+          curveLeft - 6,
+          rowTop + 12 + groupIndex * 14,
+        );
+      });
+    }
+    context.textAlign = "left";
+
+    for (const item of visibleSeries) {
+      context.beginPath();
+      context.strokeStyle = item.color;
+      context.lineWidth = item.field.endsWith("Error") ? 1.25 : 1.65;
+      context.setLineDash(item.dash);
+      trackingHistory.forEach((sample, sampleIndex) => {
+        const x = xForTime(sample.time);
+        const y = yForSeries(sample, item);
+        if (sampleIndex === 0) context.moveTo(x, y);
+        else context.lineTo(x, y);
+      });
+      context.stroke();
+      context.setLineDash([]);
+    }
+  }
+  if (trackingHover?.sample) {
+    const hoverX = curveLeft
+      + ((trackingHover.sample.time - startTime) / TRACKING_WINDOW_MS)
+      * plotWidth;
+    const hoverRowTop = margin.top + trackingHover.jointIndex * rowHeight;
+    context.fillStyle = "rgba(53, 208, 232, .08)";
+    context.fillRect(
+      curveLeft,
+      hoverRowTop,
+      plotWidth,
+      rowHeight - 7,
+    );
+    context.strokeStyle = "#35d0e8";
+    context.lineWidth = 1;
+    context.setLineDash([3, 3]);
+    context.beginPath();
+    context.moveTo(hoverX, margin.top);
+    context.lineTo(hoverX, height - margin.bottom);
+    context.stroke();
+    context.setLineDash([]);
+    drawTrackingTooltip(context, width, height);
+  }
 }
 
 function renderJointInputs(state) {
@@ -488,7 +1026,8 @@ function renderState(state) {
     $("robot-connect-btn").disabled = true;
     $("robot-disconnect-btn").disabled = true;
   }
-  renderJoints(state);
+  renderTracking(state);
+  renderMitGainSettings(state);
   renderJointInputs(state);
   renderPoseInputs(state);
   renderPrograms(state);
@@ -534,10 +1073,10 @@ function renderState(state) {
   }
   const speedPercent = Math.round(Number(state.speed_percent ?? 20));
   if (document.activeElement !== $("speed-percent")) $("speed-percent").value = speedPercent;
-  $("speed-value").textContent = `${speedPercent}%`;
+  $("speed-value").textContent = motionSpeedDisplay(speedPercent);
   const stepPercent = Math.round(Number(state.step_percent ?? 20));
   if (document.activeElement !== $("step-percent")) $("step-percent").value = stepPercent;
-  $("step-value").textContent = `${stepPercent}%`;
+  $("step-value").textContent = motionStepDisplay(stepPercent);
   const gripperSpeed = Math.round(Number(state.gripper_speed_mm_s ?? 50));
   if (document.activeElement !== $("gripper-speed")) $("gripper-speed").value = gripperSpeed;
   const limit = state.limit_warning;
@@ -569,10 +1108,22 @@ function renderState(state) {
 }
 
 async function refresh() {
-  if (refreshInFlight) return;
+  refreshGeneration += 1;
+  if (refreshInFlight) {
+    refreshPending = true;
+    return;
+  }
   refreshInFlight = true;
   try {
-    renderState(await (await fetch("/api/state")).json());
+    do {
+      refreshPending = false;
+      const requestGeneration = refreshGeneration;
+      const response = await fetch("/api/state");
+      const state = await response.json();
+      if (requestGeneration === refreshGeneration) {
+        renderState(state);
+      }
+    } while (refreshPending);
   } catch (error) {
     $("logs").textContent = `后端未连接：${error.message}`;
   } finally {
@@ -779,6 +1330,131 @@ document.querySelectorAll("[data-page]").forEach((button) => {
       page.classList.toggle("active", page.id === `page-${activePage}`);
     });
     renderPrograms(currentState);
+    drawTrackingChart();
+  });
+});
+$("tracking-clear").addEventListener("click", () => {
+  trackingHistory.length = 0;
+  trackingHover = null;
+  drawTrackingChart();
+});
+$("mit-gain-joint").addEventListener("change", () => {
+  mitGainNotice = "";
+  renderMitGainSettings(currentState);
+});
+$("mit-gain-kp").addEventListener("input", updateMitGainDraft);
+$("mit-gain-kd").addEventListener("input", updateMitGainDraft);
+$("mit-gain-apply").addEventListener("click", async () => {
+  const jointIndex = selectedMitGainIndex();
+  const kp = Number($("mit-gain-kp").value);
+  const kd = Number($("mit-gain-kd").value);
+  if (!Number.isFinite(kp) || kp < 0 || kp > 1000) {
+    showMotionWarning({
+      title: "MIT KP 输入无效",
+      message: "KP 必须是 0～1000 的数字。",
+    });
+    return;
+  }
+  if (!Number.isFinite(kd) || kd < 0 || kd > 100) {
+    showMotionWarning({
+      title: "MIT KD 输入无效",
+      message: "KD 必须是 0～100 的数字。",
+    });
+    return;
+  }
+  const button = $("mit-gain-apply");
+  button.disabled = true;
+  const result = await command("set_joint_mit_gain", {
+    index: jointIndex,
+    kp,
+    kd,
+  }).catch((error) => ({
+    ok: false,
+    message: `MIT 增益应用失败：${error.message || error}`,
+  }));
+  button.disabled = false;
+  if (result?.ok) {
+    delete mitGainDrafts[jointIndex];
+    mitGainNotice = `J${jointIndex + 1} 已应用`;
+  } else {
+    showMotionWarning({
+      title: "MIT 增益应用失败",
+      message: result?.message || "参数没有写入，请重新应用。",
+    });
+  }
+  await refresh();
+});
+$("mit-gain-restore").addEventListener("click", () => {
+  const jointIndex = selectedMitGainIndex();
+  const defaults = currentState.mit_gains?.default || {};
+  const kp = Number(defaults.kp?.[jointIndex]);
+  const kd = Number(defaults.kd?.[jointIndex]);
+  if (!Number.isFinite(kp) || !Number.isFinite(kd)) {
+    showMotionWarning({
+      title: "无法恢复默认值",
+      message: "当前硬件配置没有返回有效的 MIT 默认值。",
+    });
+    return;
+  }
+  mitGainDrafts[jointIndex] = {
+    kp: kp.toFixed(2),
+    kd: kd.toFixed(2),
+  };
+  mitGainNotice = "默认值待应用";
+  renderMitGainSettings(currentState);
+});
+$("tracking-pause").addEventListener("click", () => {
+  trackingPaused = !trackingPaused;
+  const button = $("tracking-pause");
+  button.textContent = trackingPaused ? "继续曲线" : "暂停曲线";
+  button.classList.toggle("amber", trackingPaused);
+  if (trackingPaused) trackingHover = null;
+  drawTrackingChart();
+});
+$("tracking-export").addEventListener("click", exportTrackingCsv);
+const trackingCanvas = $("tracking-canvas");
+trackingCanvas.addEventListener("mousemove", (event) => {
+  const layout = trackingChartLayout;
+  if (!layout || !trackingHistory.length) return;
+  const rect = trackingCanvas.getBoundingClientRect();
+  const mouseX = event.clientX - rect.left;
+  const mouseY = event.clientY - rect.top;
+  const plotBottom = layout.margin.top + layout.rowHeight * 6;
+  if (
+    mouseX < layout.curveLeft ||
+    mouseY < layout.margin.top ||
+    mouseY >= plotBottom
+  ) {
+    if (trackingHover) {
+      trackingHover = null;
+      drawTrackingChart();
+    }
+    return;
+  }
+  const hoverTime = layout.startTime
+    + ((mouseX - layout.curveLeft) / layout.plotWidth) * layout.windowMs;
+  const sample = trackingHistory.reduce((closest, candidate) =>
+    Math.abs(candidate.time - hoverTime) < Math.abs(closest.time - hoverTime)
+      ? candidate
+      : closest
+  );
+  const jointIndex = Math.min(
+    5,
+    Math.floor((mouseY - layout.margin.top) / layout.rowHeight),
+  );
+  trackingHover = {x: mouseX, y: mouseY, sample, jointIndex};
+  drawTrackingChart();
+});
+trackingCanvas.addEventListener("mouseleave", () => {
+  trackingHover = null;
+  drawTrackingChart();
+});
+document.querySelectorAll("[data-tracking-series]").forEach((input) => {
+  input.addEventListener("change", () => {
+    const seriesId = input.dataset.trackingSeries;
+    if (input.checked) enabledTrackingSeries.add(seriesId);
+    else enabledTrackingSeries.delete(seriesId);
+    drawTrackingChart();
   });
 });
 $("program-key").addEventListener("change", async (event) => {
@@ -875,8 +1551,24 @@ $("motion-acceleration").addEventListener("input", () => {
 });
 $("motion-acceleration-save").addEventListener("click", async () => {
   const value = Number($("motion-acceleration").value || 0);
-  const result = await queueUtilityCommand("set_motion_acceleration", {value});
-  if (result?.ok) motionAccelerationDirty = false;
+  const button = $("motion-acceleration-save");
+  button.disabled = true;
+  const result = await command("set_motion_acceleration", {value})
+    .catch((error) => ({
+      ok: false,
+      message: `加速度设置失败：${error.message || error}`,
+    }))
+    .finally(() => {
+      button.disabled = false;
+    });
+  if (result?.ok) {
+    motionAccelerationDirty = false;
+  } else {
+    showMotionWarning({
+      title: "六轴加速度设置失败",
+      message: result?.message || "设置没有保存，请重新设置",
+    });
+  }
   await refresh();
 });
 $("restore-bindings").addEventListener("click", () => {
@@ -885,7 +1577,7 @@ $("restore-bindings").addEventListener("click", () => {
   renderBindings();
 });
 $("speed-percent").addEventListener("input", (event) => {
-  $("speed-value").textContent = `${Math.round(Number(event.target.value) || 0)}%`;
+  $("speed-value").textContent = motionSpeedDisplay(event.target.value);
 });
 $("speed-percent").addEventListener("change", (event) => {
   const value = Math.max(1, Math.min(100, Math.round(Number(event.target.value) || 1)));
@@ -893,7 +1585,7 @@ $("speed-percent").addEventListener("change", (event) => {
   queueUtilityCommand("set_speed_percent", {value}).then(refresh);
 });
 $("step-percent").addEventListener("input", (event) => {
-  $("step-value").textContent = `${Math.round(Number(event.target.value) || 0)}%`;
+  $("step-value").textContent = motionStepDisplay(event.target.value);
 });
 $("step-percent").addEventListener("change", (event) => {
   const value = Math.max(1, Math.min(100, Math.round(Number(event.target.value) || 1)));
@@ -944,7 +1636,10 @@ document.addEventListener("keydown", async (event) => {
     return;
   }
   if (isTextInput) return;
-  const keyboardControlEnabled = activePage === "control" || Boolean(currentState.program_teaching);
+  const keyboardControlEnabled =
+    activePage === "control" ||
+    activePage === "tracking" ||
+    Boolean(currentState.program_teaching);
   if (keyboardControlEnabled && activeMode === "manual_axis") {
     const manual = manualAxisSpec(event.code);
     if (manual?.kind === "axis") {
@@ -1039,6 +1734,7 @@ window.addEventListener("blur", () => {
   pressedControlCodes.clear();
   stopActiveJog().then(refresh);
 });
+window.addEventListener("resize", drawTrackingChart);
 const modelFrame = $("model-frame");
 modelFrame.addEventListener("pointerdown", () => window.focus());
 modelFrame.addEventListener("focus", () => {

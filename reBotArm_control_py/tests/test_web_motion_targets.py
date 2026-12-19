@@ -28,6 +28,10 @@ def make_hardware() -> TeachHardware:
     hardware.speed_percent = 20.0
     hardware.step_percent = 20.0
     hardware.controller = Mock()
+    hardware.controller.joint_velocity_target = np.zeros(6)
+    hardware.controller.joint_feedforward_torque = np.zeros(6)
+    hardware.controller._arm_group._mit_kp = np.zeros(6)
+    hardware.controller._arm_group._mit_kd = np.zeros(6)
     hardware.robot = Mock()
     hardware._apply_motion_settings()
     hardware.limit_warning = None
@@ -39,6 +43,8 @@ def make_hardware() -> TeachHardware:
     hardware.controller._arm_group._pv_vlim = np.zeros(6)
     hardware.controller.move_joints_safely.return_value = True
     hardware.controller.joint_command = np.zeros(6)
+    hardware._actual_joint_velocities = np.zeros(6)
+    hardware._actual_joint_torques = np.zeros(6)
     return hardware
 
 
@@ -120,7 +126,26 @@ class JointPositionInputTests(unittest.TestCase):
         hardware.gripper_settings.snapshot.return_value = {}
         hardware.controller.joint_required_velocity = np.zeros(6)
         hardware.controller.joint_command_velocity = np.zeros(6)
-        hardware._actual_joint_velocities = np.zeros(6)
+        hardware.controller.joint_command = np.deg2rad(
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        )
+        hardware.controller.joint_velocity_target = np.deg2rad(
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        )
+        hardware.controller.joint_feedforward_torque = np.array(
+            [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+        )
+        hardware.controller._arm_group._mit_kp = np.full(6, 10.0)
+        hardware.controller._arm_group._mit_kd = np.ones(6)
+        hardware.raw_q[:6] = np.deg2rad(
+            [0.8, 1.7, 2.6, 3.9, 4.6, 5.4]
+        )
+        hardware._actual_joint_velocities = np.deg2rad(
+            [0.5, 1.5, 2.5, 3.5, 4.5, 5.5]
+        )
+        hardware._actual_joint_torques = np.array(
+            [1.1, 1.2, 1.3, 1.4, 1.5, 1.6]
+        )
         hardware._pose = Mock(return_value={
             "x": 0.0, "y": 0.0, "z": 0.0,
             "roll": 0.0, "pitch": 0.0, "yaw": 0.0,
@@ -137,6 +162,34 @@ class JointPositionInputTests(unittest.TestCase):
 
         self.assertFalse(reader.is_alive())
         self.assertEqual(result["state"]["backend"], "hardware")
+        np.testing.assert_allclose(
+            result["state"]["q_target_deg"],
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        )
+        np.testing.assert_allclose(
+            result["state"]["q_actual_deg"],
+            [0.8, 1.7, 2.6, 3.9, 4.6, 5.4],
+        )
+        np.testing.assert_allclose(
+            result["state"]["velocity_target_deg_s"],
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        )
+        np.testing.assert_allclose(
+            result["state"]["velocity_actual_deg_s"],
+            [0.5, 1.5, 2.5, 3.5, 4.5, 5.5],
+        )
+        np.testing.assert_allclose(
+            result["state"]["velocity_error_deg_s"],
+            [0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+        )
+        np.testing.assert_allclose(
+            result["state"]["torque_actual_nm"],
+            [1.1, 1.2, 1.3, 1.4, 1.5, 1.6],
+        )
+        np.testing.assert_allclose(
+            result["state"]["torque_feedforward_nm"],
+            [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+        )
 
     def test_enable_resyncs_target_to_physical_joint_positions(self):
         hardware = make_hardware()

@@ -306,6 +306,16 @@ class TeachRequestHandler(BaseHTTPRequestHandler):
                     ok = sim.set_speed_percent(float(payload.get("value", 0.0)))
                 elif action == "set_step_percent":
                     ok = sim.set_step_percent(float(payload.get("value", 0.0)))
+                elif action == "set_joint_mit_gain":
+                    ok = sim.set_joint_mit_gain(
+                        int(payload.get("index", -1)),
+                        float(payload.get("kp", float("nan"))),
+                        float(payload.get("kd", float("nan"))),
+                    )
+                elif action == "restore_joint_mit_gain":
+                    ok = sim.restore_joint_mit_gain(
+                        int(payload.get("index", -1))
+                    )
                 elif action == "set_motion_acceleration":
                     ok = sim.set_motion_acceleration(
                         float(payload.get("value", 0.0))
@@ -611,6 +621,8 @@ class TeachRequestHandler(BaseHTTPRequestHandler):
                             if CAN_CHANNEL_RE.fullmatch(channel)
                             else None
                         ),
+                        motion_settings=self.app.motion_settings,
+                        mit_gain_settings=self.app.mit_gain_settings,
                     )
                 except Exception as exc:
                     return False, f"端口配置错误：{exc}"

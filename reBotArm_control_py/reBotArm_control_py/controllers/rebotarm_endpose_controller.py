@@ -108,6 +108,8 @@ class RebotArmEndPose:
 
         if self._arm_group is None:
             raise ValueError("配置中缺少 arm 组，请检查 groups 配置")
+        self._arm_base_mit_kp = self._arm_group._mit_kp.copy()
+        self._arm_base_mit_kd = self._arm_group._mit_kd.copy()
 
         self._n = self._arm_group.num_joints
         self._dt = dt
@@ -126,6 +128,7 @@ class RebotArmEndPose:
         self._q_target: np.ndarray = np.zeros(self._n)
         self._q_command: np.ndarray = np.zeros(self._n)
         self._qd_target: np.ndarray = np.zeros(self._n)
+        self._tau_feedforward: np.ndarray = np.zeros(self._n)
         self._q_command_velocity: np.ndarray = np.zeros(self._n)
         self._q_required_velocity: np.ndarray = np.zeros(self._n)
         self._qd_filtered: np.ndarray = np.zeros(self._n)
@@ -325,6 +328,50 @@ class RebotArmEndPose:
     @property
     def joint_required_velocity(self) -> np.ndarray:
         return self._q_required_velocity.copy()
+
+    @property
+    def joint_velocity_target(self) -> np.ndarray:
+        return self._qd_target.copy()
+
+    @property
+    def joint_feedforward_torque(self) -> np.ndarray:
+        return self._tau_feedforward.copy()
+
+    @property
+    def arm_mit_gains(self) -> tuple[np.ndarray, np.ndarray]:
+        return (
+            self._arm_group._mit_kp.copy(),
+            self._arm_group._mit_kd.copy(),
+        )
+
+    @property
+    def arm_mit_default_gains(self) -> tuple[np.ndarray, np.ndarray]:
+        return self._arm_base_mit_kp.copy(), self._arm_base_mit_kd.copy()
+
+    def set_joint_mit_gain(self, index: int, kp: float, kd: float) -> bool:
+        joint_index = int(index)
+        if not 0 <= joint_index < self._n:
+            return False
+        kp_value = float(kp)
+        kd_value = float(kd)
+        if (
+            not np.isfinite(kp_value)
+            or not np.isfinite(kd_value)
+            or kp_value < 0.0
+            or kd_value < 0.0
+        ):
+            return False
+        self._arm_group._mit_kp[joint_index] = kp_value
+        self._arm_group._mit_kd[joint_index] = kd_value
+        return True
+
+    def restore_joint_mit_gain(self, index: int) -> bool:
+        joint_index = int(index)
+        if not 0 <= joint_index < self._n:
+            return False
+        self._arm_group._mit_kp[joint_index] = self._arm_base_mit_kp[joint_index]
+        self._arm_group._mit_kd[joint_index] = self._arm_base_mit_kd[joint_index]
+        return True
 
     def open_gripper(self) -> None:
         if self._has_gripper:
@@ -629,7 +676,7 @@ class RebotArmEndPose:
                     tau_ff = compute_generalized_gravity(self._model, q_now, self._data)[: self._n]
                     # tau_ff[1] *= 1.55  # joint2 额外补偿
                     # tau_ff[2] *= 1.55  # joint3 额外补偿
-                    
+                self._tau_feedforward = np.asarray(tau_ff, dtype=np.float64).copy()
                 self._arm_group.send_mit(
                     self._q_command,
                     vel=self._qd_target,

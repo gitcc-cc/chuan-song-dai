@@ -44,6 +44,7 @@ from web.motion_settings import (
     DEFAULT_MOTION_ACCELERATION_DEG_S2,
     MotionSettingsStore,
 )
+from web.mit_gain_settings import MitGainSettingsStore
 from web.speed_config import (
     DEFAULT_GRIPPER_SPEED_MM_S,
     DEFAULT_STEP_PERCENT,
@@ -71,6 +72,7 @@ class TeachHardware:
         can_bitrate: int | None = None,
         gripper_settings: GripperSettingsStore | None = None,
         motion_settings: MotionSettingsStore | None = None,
+        mit_gain_settings: MitGainSettingsStore | None = None,
     ) -> None:
         self.channel = str(channel).strip()
         if not self.channel:
@@ -78,6 +80,8 @@ class TeachHardware:
         self.robot = RebotArm(hw_yaml=hw_yaml, channel=self.channel)
         self.can_bitrate = int(can_bitrate) if can_bitrate is not None else None
         self.controller = RebotArmEndPose(self.robot)
+        self.mit_gain_settings = mit_gain_settings or MitGainSettingsStore()
+        self._apply_mit_gain_settings()
         self.model = load_robot_model()
         self.data = self.model.createData()
         self.end_frame_id = get_end_effector_frame_id(self.model)
@@ -86,6 +90,7 @@ class TeachHardware:
         self._last_feedback_q: np.ndarray | None = None
         self._last_feedback_time: float | None = None
         self._actual_joint_velocities = np.zeros(6, dtype=np.float64)
+        self._actual_joint_torques = np.zeros(6, dtype=np.float64)
         self.q = pin.neutral(self.model).astype(float).copy()
         self.mode = "linear"
         self.selected_joint = 0
@@ -122,6 +127,17 @@ class TeachHardware:
         self._apply_gripper_max_opening()
         self._apply_gripper_force()
         self._log(f"初始化真实硬件后端，端口 {self.channel}")
+
+    def _apply_mit_gain_settings(self) -> None:
+        gains = self.mit_gain_settings.snapshot()["applied"]
+        kp = np.asarray(gains["kp"][:6], dtype=np.float64)
+        kd = np.asarray(gains["kd"][:6], dtype=np.float64)
+        for index in range(6):
+            self.controller.set_joint_mit_gain(
+                index,
+                float(kp[index]),
+                float(kd[index]),
+            )
 
     def _load_points(self) -> list[dict[str, Any] | None]:
         try:
@@ -313,8 +329,9 @@ class TeachHardware:
             self._sync_model_q()
             return
         try:
-            q, _, _ = self.robot.get_state()
+            q, _, torques = self.robot.get_state()
             values = np.asarray(q, dtype=np.float64).reshape(-1)
+            torque_values = np.asarray(torques, dtype=np.float64).reshape(-1)
             if values.shape[0] >= 6:
                 feedback_q = values[:6].copy()
                 now = time.monotonic()
@@ -333,6 +350,8 @@ class TeachHardware:
                         )
                 self._last_feedback_q = feedback_q
                 self._last_feedback_time = now
+            if torque_values.shape[0] >= 6:
+                self._actual_joint_torques = torque_values[:6].copy()
             self.raw_q[: min(len(values), len(self.raw_q))] = values[: min(len(values), len(self.raw_q))]
             self.feedback_ok = any(
                 motor.get_state() is not None
@@ -390,12 +409,44 @@ class TeachHardware:
                 self._sync_from_hardware()
             finally:
                 self._lock.release()
+        actual_joints_deg = self._hardware_joints_deg()
+        target_joints_deg = np.degrees(
+            np.asarray(self.controller.joint_command[:6], dtype=float)
+        ).tolist()
+        velocity_target_deg_s = np.degrees(
+            np.asarray(self.controller.joint_velocity_target[:6], dtype=float)
+        )
+        velocity_actual_deg_s = np.degrees(self._actual_joint_velocities)
+        velocity_error_deg_s = velocity_target_deg_s - velocity_actual_deg_s
+        velocity_command = np.asarray(
+            self.controller.joint_velocity_target[:6], dtype=float
+        )
+        velocity_actual = np.asarray(self._actual_joint_velocities, dtype=float)
+        position_error = (
+            np.asarray(self.controller.joint_command[:6], dtype=float)
+            - np.asarray(self.raw_q[:6], dtype=float)
+        )
+        kp = np.asarray(self.controller._arm_group._mit_kp[:6], dtype=float)
+        kd = np.asarray(self.controller._arm_group._mit_kd[:6], dtype=float)
+        torque_feedforward = np.asarray(
+            self.controller.joint_feedforward_torque[:6], dtype=float
+        )
+        torque_target = (
+            kp * position_error
+            + kd * (velocity_command - velocity_actual)
+            + torque_feedforward
+        )
+        torque_actual = np.asarray(self._actual_joint_torques, dtype=float)
         motion_settings = getattr(self, "motion_settings", None)
         acceleration = (
             motion_settings.snapshot()["acceleration_deg_s2"]
             if motion_settings is not None
             else DEFAULT_MOTION_ACCELERATION_DEG_S2
         )
+        mit_gain_settings = getattr(self, "mit_gain_settings", None)
+        if mit_gain_settings is None:
+            mit_gain_settings = MitGainSettingsStore()
+        mit_gain_snapshot = mit_gain_settings.snapshot()
         return {
             "backend": "hardware",
             "backend_label": f"真实硬件 · {self.channel}",
@@ -410,7 +461,23 @@ class TeachHardware:
             "mode": self.mode,
             "selected_joint": self.selected_joint,
             "joint_limits_deg": [list(v) for v in HARDWARE_LIMITS_DEG],
-            "joints_deg": self._hardware_joints_deg(),
+            "joints_deg": actual_joints_deg,
+            "q_target_deg": target_joints_deg,
+            "q_actual_deg": actual_joints_deg,
+            "velocity_target_deg_s": velocity_target_deg_s.tolist(),
+            "velocity_actual_deg_s": velocity_actual_deg_s.tolist(),
+            "velocity_error_deg_s": velocity_error_deg_s.tolist(),
+            "torque_target_nm": torque_target.tolist(),
+            "torque_actual_nm": torque_actual.tolist(),
+            "torque_feedforward_nm": torque_feedforward.tolist(),
+            "torque_target_error_nm": (torque_target - torque_actual).tolist(),
+            "torque_feedforward_error_nm": (
+                torque_feedforward - torque_actual
+            ).tolist(),
+            "mit_gains": {
+                **mit_gain_snapshot,
+                "mode": self.controller._arm_control_mode,
+            },
             "joint_required_velocity_deg_s": np.degrees(
                 self.controller.joint_required_velocity
             ).tolist(),
@@ -457,6 +524,43 @@ class TeachHardware:
             self.step_percent = normalize_speed_percent(value)
             self._apply_motion_settings()
             return True
+
+    def set_joint_mit_gain(self, index: int, kp: float, kd: float) -> bool:
+        try:
+            settings = self.mit_gain_settings.set_joint(index, kp, kd)
+        except ValueError as exc:
+            self.message = str(exc)
+            return False
+        gain = settings["applied"]
+        joint_index = int(index)
+        ok = self.controller.set_joint_mit_gain(
+            joint_index,
+            float(gain["kp"][joint_index]),
+            float(gain["kd"][joint_index]),
+        )
+        if not ok:
+            self.message = "MIT 增益写入控制器失败"
+            return False
+        self.message = (
+            f"J{joint_index + 1} MIT 增益已应用："
+            f"KP {gain['kp'][joint_index]:.2f}，"
+            f"KD {gain['kd'][joint_index]:.2f}"
+        )
+        self._log(self.message)
+        return True
+
+    def restore_joint_mit_gain(self, index: int) -> bool:
+        joint_index = int(index)
+        snapshot = self.mit_gain_settings.snapshot()
+        defaults = snapshot["default"]
+        if not 0 <= joint_index < 6:
+            self.message = "关节编号必须是 J1～J6"
+            return False
+        return self.set_joint_mit_gain(
+            joint_index,
+            defaults["kp"][joint_index],
+            defaults["kd"][joint_index],
+        )
 
     def set_motion_acceleration(self, value: float) -> bool:
         try:
